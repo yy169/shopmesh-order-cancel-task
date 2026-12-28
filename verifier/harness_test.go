@@ -150,16 +150,24 @@ func run(m *testing.M) int {
 		cmd := exec.Command(filepath.Join(bin, name+exeSuffix()))
 		cmd.Dir = ws
 		cmd.Env = append(os.Environ(), env...)
-		f, _ := os.Create(filepath.Join(logDir, name+".log"))
+		f, err := os.Create(filepath.Join(logDir, name+".log"))
+		if err != nil {
+			return nil, err
+		}
 		cmd.Stdout, cmd.Stderr = f, f
-		return cmd, cmd.Start()
+		err = cmd.Start()
+		f.Close() // the child keeps its own handle; closing ours lets Windows delete the temp dir later
+		return cmd, err
 	}
+	// stop kills a service and waits for it, so its binary and log are no longer
+	// held open (on Windows an open file cannot be removed).
+	stop := func(c *exec.Cmd) { _ = c.Process.Kill(); _ = c.Wait() }
 	inv, err := start("inventory-svc", "INVENTORY_ADDR="+invAddr, "INVENTORY_FILE="+filepath.Join(fixtures, "inventory.json"))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	defer inv.Process.Kill()
+	defer stop(inv)
 	if err := waitHealthy(invURL); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -223,12 +231,17 @@ func run(m *testing.M) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	defer ord.Process.Kill()
+	defer stop(ord)
 	if err := waitHealthy(orderURL); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
 	code := m.Run()
+	// With -race the services report data races to their logs; any report fails the run.
+	if raceReported(logDir) {
+		fmt.Fprintln(os.Stderr, "FAIL: a service under test reported WARNING: DATA RACE")
+		code = 1
+	}
 	if code != 0 {
 		dumpLogs(logDir)
 	}
@@ -358,4 +371,15 @@ func count(xs []string, x string) int {
 		}
 	}
 	return n
+}
+
+// raceReported reports whether any service log in dir contains a race-detector report.
+func raceReported(dir string) bool {
+	logs, _ := filepath.Glob(filepath.Join(dir, "*.log"))
+	for _, l := range logs {
+		if b, err := os.ReadFile(l); err == nil && strings.Contains(string(b), "WARNING: DATA RACE") {
+			return true
+		}
+	}
+	return false
 }

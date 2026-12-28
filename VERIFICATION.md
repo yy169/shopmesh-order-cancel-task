@@ -303,3 +303,7 @@ ok
 $ (cd solution && GOOS=windows GOARCH=amd64 go vet ./... && GOOS=windows GOARCH=amd64 go build ./... && echo ok)
 ok
 ```
+
+## 附：Windows 实跑（独立复核者，2026-12-28）
+
+在 Windows 11（10.0.26200）、`go1.26.2 windows/amd64`、Git Bash、git 2.55.0（`core.autocrlf=true`）、`CGO_ENABLED=0` 上，对 commit `99ef2bf` 的干净克隆运行：`./verifier/run.sh solution` exit 0（26/26）；`./verifier/run.sh workspace` exit 1（F01–F17 失败，R01–R09 通过）；`./scripts/selfcheck.sh` exit 0（m01–m18 均被具名测试抓到，alt1 通过）；`solution.patch` 应用后与 `solution/` 无差异。原始输出由复核者保存，未在此转录。之后的提交只改了：Windows 上临时目录清理（父进程关闭日志句柄、`Kill` 后 `Wait`）、`-race` 时扫描服务日志中的 `WARNING: DATA RACE` 并判失败、TASK.md 超时容差说明。`-race` 仍未在任何机器上实跑。

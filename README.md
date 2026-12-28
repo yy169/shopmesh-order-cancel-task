@@ -20,7 +20,7 @@
 - `verifier/run.sh`：需要 **bash + Go ≥ 1.22**。无数据库、无 Docker、无第三方依赖，离线可跑。
 - `scripts/selfcheck.sh`：另需 **git**（`git apply` 打变异补丁）、**grep**、**awk**（还用到 coreutils 的 `cp`/`mktemp`/`sed`）。`JOBS=N` 可并行跑 N 个变异体（需 bash ≥ 4.3）。
 - 有 cgo + gcc 时 `run.sh` 自动启用 `-race`：解题者单测、验收器本身和被测的两个服务二进制都以 `-race` 编译。
-- **实际验证平台**：Linux arm64（go1.23.4），见 [`VERIFICATION.md`](VERIFICATION.md)。Windows：验收器已处理 `.exe` 后缀，并已在 Linux 上用 `GOOS=windows go test -c` 交叉编译通过（macOS 同样交叉编译通过），**但作者没有在真实 Windows / macOS 上运行过**；Windows 请在 Git Bash 下运行，CI 里配了 windows-latest 任务。
+- **实际验证平台**：Linux arm64（go1.23.4），见 [`VERIFICATION.md`](VERIFICATION.md)。Windows：验收器已处理 `.exe` 后缀，并已在 Linux 上用 `GOOS=windows go test -c` 交叉编译通过（macOS 同样交叉编译通过），并已由独立复核者在 Windows 11 + go1.26.2 上实跑三条命令通过（见 VERIFICATION.md 附录；macOS 未实跑）；Windows 请在 Git Bash 下运行，CI 里配了 windows-latest 任务。
 - 两个服务都是纯内存存储，每次启动从 JSON 种子数据重建，结果可稳定复现。
 - 本题为后端 API，无 UI 交互；性能不作硬指标；并发正确性由 F05（25 路并发取消）和 F10（支付/取消竞态，顺序由代理确定）覆盖，有 gcc 时再加 `-race`。
 

@@ -80,7 +80,7 @@
 可靠性要求：
 
 - **先确认库存回补成功，再改订单。** inventory-svc 不可达、超时或返回 5xx 时，返回 `502 INVENTORY_UNAVAILABLE`，订单**整单保持原样**（`status`、`cancel_reason`、`cancelled_at`、`refund_cents`、`updated_at` 都不变），不记 `cancelled` 事件；恢复后重试取消可以成功，且库存只回补一次。
-- **调用 inventory-svc 的超时必须 ≤ 3 秒**：库存服务迟迟不应答时，取消请求应在约 3 秒内返回 `502 INVENTORY_UNAVAILABLE`，订单不变。
+- **调用 inventory-svc 的超时必须 ≤ 3 秒**：库存服务迟迟不应答时，取消请求应在约 3 秒内返回 `502 INVENTORY_UNAVAILABLE`，订单不变（验收器给调度与网络留了容差：库存服务 5 秒不应答时，要求 4.5 秒内收到 502）。
 - **并发安全。** 同一订单同时收到多个取消请求，全部返回 200，库存只回补一次、只记一个事件。支付与取消并发时，最终结果必须自洽：如果支付请求返回了 200，订单被取消时 `refund_cents` 必须等于总额；如果支付失败，则不退款。
 - 已取消订单再 `pay` / `ship` → `409 INVALID_STATE`。
 - 是否退款只看订单状态：订单处于 `paid` 才算已付款。若某次 `pay` 返回了错误（例如 502，哪怕 inventory-svc 其实已经 commit、只是应答丢了），订单仍是 `pending_payment`，之后取消时 `refund_cents = 0`；库存侧按预留单当时的实际状态回补（`active` 释放占用、`committed` 回补实物），保证库存账与 inventory-svc 一致、只回补一次。（若你的实现在应答丢失时重试并让 `pay` 返回 200，订单就是 `paid`，取消时退全款，同样算对。）
