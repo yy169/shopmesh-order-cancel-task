@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +34,12 @@ var (
 	// 3 = forward to inventory-svc, then drop the connection instead of answering
 	// (the inventory change happened, but order-svc never hears about it).
 	proxyMode atomic.Int32
+	// proxyDropOnce, when set, applies mode 3 to ONE request only: the next
+	// request whose path ends with *proxyDropOnce is forwarded to inventory-svc
+	// and its answer dropped; the setting then clears itself, so a retry by
+	// order-svc goes through normally. An implementation that does not retry
+	// sees one lost answer; one that retries can still succeed.
+	proxyDropOnce atomic.Pointer[string]
 	// proxyDelayMS delays every request before it is forwarded. If order-svc
 	// gives up (closes the connection) during the delay, nothing is forwarded.
 	proxyDelayMS atomic.Int32
@@ -87,14 +94,30 @@ func freePort() (string, error) {
 	return l.Addr().String(), nil
 }
 
-func waitHealthy(base string) error {
+// waitHealthy waits until base answers /healthz with 200 while the service
+// process (exited is closed when it ends) is still running. freePort releases
+// the port before the service binds it, so with several verifiers running at
+// once another process can take the port first: the service then exits, and
+// /healthz would be answered by someone else's service. So the process must
+// still be alive a moment after the first healthy answer.
+func waitHealthy(base string, exited <-chan struct{}) error {
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
+		select {
+		case <-exited:
+			return fmt.Errorf("%s: service exited before it became healthy (port taken?)", base)
+		default:
+		}
 		resp, err := client.Get(base + "/healthz")
 		if err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == 200 {
-				return nil
+				select {
+				case <-exited:
+					return fmt.Errorf("%s: service exited; /healthz was answered by another process", base)
+				case <-time.After(500 * time.Millisecond):
+					return nil
+				}
 			}
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -137,41 +160,57 @@ func run(m *testing.M) int {
 		}
 	}
 
-	invAddr, _ := freePort()
-	ordAddr, _ := freePort()
-	invURL = "http://" + invAddr
-	orderURL = "http://" + ordAddr
-
 	logDir := os.Getenv("SERVICE_LOG_DIR")
 	if logDir == "" {
 		logDir = bin
 	}
-	start := func(name string, env ...string) (*exec.Cmd, error) {
-		cmd := exec.Command(filepath.Join(bin, name+exeSuffix()))
-		cmd.Dir = ws
-		cmd.Env = append(os.Environ(), env...)
-		f, err := os.Create(filepath.Join(logDir, name+".log"))
-		if err != nil {
-			return nil, err
+	// launch starts a service on a free port (env gets the address) and waits
+	// until it is healthy. If the port was taken by another process in the
+	// meantime the service exits; launch then retries on a new port.
+	// The returned stop is idempotent: it kills the process and waits for it, so
+	// its binary and log are no longer held open (on Windows an open file cannot
+	// be removed) and its log is complete before it is read.
+	launch := func(name string, env func(addr string) []string) (string, func(), error) {
+		var lastErr error
+		for attempt := 0; attempt < 5; attempt++ {
+			addr, err := freePort()
+			if err != nil {
+				return "", nil, err
+			}
+			cmd := exec.Command(filepath.Join(bin, name+exeSuffix()))
+			cmd.Dir = ws
+			cmd.Env = append(os.Environ(), env(addr)...)
+			f, err := os.Create(filepath.Join(logDir, name+".log"))
+			if err != nil {
+				return "", nil, err
+			}
+			cmd.Stdout, cmd.Stderr = f, f
+			err = cmd.Start()
+			f.Close() // the child keeps its own handle; closing ours lets Windows delete the temp dir later
+			if err != nil {
+				return "", nil, err
+			}
+			exited := make(chan struct{})
+			go func() { _ = cmd.Wait(); close(exited) }()
+			var once sync.Once
+			stop := func() { once.Do(func() { _ = cmd.Process.Kill(); <-exited }) }
+			base := "http://" + addr
+			if lastErr = waitHealthy(base, exited); lastErr == nil {
+				return base, stop, nil
+			}
+			stop()
 		}
-		cmd.Stdout, cmd.Stderr = f, f
-		err = cmd.Start()
-		f.Close() // the child keeps its own handle; closing ours lets Windows delete the temp dir later
-		return cmd, err
+		return "", nil, fmt.Errorf("%s: %v", name, lastErr)
 	}
-	// stop kills a service and waits for it, so its binary and log are no longer
-	// held open (on Windows an open file cannot be removed).
-	stop := func(c *exec.Cmd) { _ = c.Process.Kill(); _ = c.Wait() }
-	inv, err := start("inventory-svc", "INVENTORY_ADDR="+invAddr, "INVENTORY_FILE="+filepath.Join(fixtures, "inventory.json"))
+	var stopInv func()
+	invURL, stopInv, err = launch("inventory-svc", func(addr string) []string {
+		return []string{"INVENTORY_ADDR=" + addr, "INVENTORY_FILE=" + filepath.Join(fixtures, "inventory.json")}
+	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	defer stop(inv)
-	if err := waitHealthy(invURL); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 2
-	}
+	defer stopInv() // safety net for early returns
 
 	// Proxy between order-svc and inventory-svc, so tests can simulate an outage.
 	target, _ := url.Parse(invURL)
@@ -190,6 +229,11 @@ func run(m *testing.M) int {
 					c.Close()
 				}
 			}
+		}
+		if p := proxyDropOnce.Load(); p != nil && strings.HasSuffix(r.URL.Path, *p) && proxyDropOnce.CompareAndSwap(p, nil) {
+			rp.ServeHTTP(httptest.NewRecorder(), r)
+			drop()
+			return
 		}
 		switch proxyMode.Load() {
 		case 1:
@@ -226,17 +270,19 @@ func run(m *testing.M) int {
 	go proxy.Serve(pl)
 	defer proxy.Shutdown(context.Background())
 
-	ord, err := start("order-svc", "ORDER_ADDR="+ordAddr, "INVENTORY_URL=http://"+pl.Addr().String(), "CATALOG_FILE="+filepath.Join(fixtures, "catalog.json"))
+	var stopOrd func()
+	orderURL, stopOrd, err = launch("order-svc", func(addr string) []string {
+		return []string{"ORDER_ADDR=" + addr, "INVENTORY_URL=http://" + pl.Addr().String(), "CATALOG_FILE=" + filepath.Join(fixtures, "catalog.json")}
+	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	defer stop(ord)
-	if err := waitHealthy(orderURL); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 2
-	}
+	defer stopOrd() // safety net for early returns
 	code := m.Run()
+	// Stop both services (and wait for them) before their logs are read.
+	stopOrd()
+	stopInv()
 	// With -race the services report data races to their logs; any report fails the run.
 	if raceReported(logDir) {
 		fmt.Fprintln(os.Stderr, "FAIL: a service under test reported WARNING: DATA RACE")
@@ -352,13 +398,24 @@ func pay(t *testing.T, id string) {
 
 func eventTypes(t *testing.T, id string) []string {
 	t.Helper()
+	var out []string
+	for _, e := range events(t, id) {
+		out = append(out, e.Type)
+	}
+	return out
+}
+
+type event struct{ Type, At string }
+
+func events(t *testing.T, id string) []event {
+	t.Helper()
 	r := call(t, "GET", orderURL+"/orders/"+id+"/events", nil)
 	expect(t, r, 200, "")
-	var out []string
+	var out []event
 	evs, _ := r.Body["events"].([]any)
 	for _, e := range evs {
 		m, _ := e.(map[string]any)
-		out = append(out, str(m["type"]))
+		out = append(out, event{str(m["type"]), str(m["at"])})
 	}
 	return out
 }

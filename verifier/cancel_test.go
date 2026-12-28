@@ -53,6 +53,36 @@ func mustRFC3339(t *testing.T, r resp) {
 	}
 }
 
+// mustEvents checks the order's event stream is exactly want, and that the
+// cancelled event carries a non-zero RFC 3339 timestamp.
+func mustEvents(t *testing.T, id string, want ...string) {
+	t.Helper()
+	evs := events(t, id)
+	var got []string
+	for _, e := range evs {
+		got = append(got, e.Type)
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("events = %v, want %v", got, want)
+	}
+	for _, e := range evs {
+		if e.Type != "cancelled" {
+			continue
+		}
+		ts, err := time.Parse(time.RFC3339, e.At)
+		if err != nil || ts.IsZero() {
+			t.Fatalf("cancelled event at = %q: want a non-zero RFC 3339 time (err %v)", e.At, err)
+		}
+	}
+}
+
+// dropNextAnswer makes the proxy forward the next request whose path ends with
+// suffix to inventory-svc and then drop the answer, once (see proxyDropOnce).
+func dropNextAnswer(suffix string) { proxyDropOnce.Store(&suffix) }
+
+// dropWasUsed reports whether the one-shot drop was consumed, and clears it.
+func dropWasUsed() bool { return proxyDropOnce.Swap(nil) == nil }
+
 func TestF01_CancelPendingReleasesHold(t *testing.T) {
 	kb0, ms0 := stock(t, "KB-ERGO-01"), stock(t, "MS-WL-02")
 	o := createOrder(t, ln{"KB-ERGO-01", 3}, ln{"MS-WL-02", 2})
@@ -81,11 +111,13 @@ func TestF01_CancelPendingReleasesHold(t *testing.T) {
 	if str(res.Body["status"]) != "released" {
 		t.Fatalf("reservation status = %v", res.Body["status"])
 	}
+	mustEvents(t, id, "created", "cancelled")
 }
 
 func TestF02_CancelPaidRestocksAndRefunds(t *testing.T) {
 	mn0 := stock(t, "MN-27-4K")
-	o := createOrder(t, ln{"MN-27-4K", 2})
+	// Two lines of the same SKU: inventory-svc holds them together (2 units).
+	o := createOrder(t, ln{"MN-27-4K", 1}, ln{"MN-27-4K", 1})
 	id := str(o["id"])
 	pay(t, id)
 	if mid := stock(t, "MN-27-4K"); mid.OnHand != mn0.OnHand-2 {
@@ -103,10 +135,12 @@ func TestF02_CancelPaidRestocksAndRefunds(t *testing.T) {
 	if mn1 := stock(t, "MN-27-4K"); mn1 != mn0 {
 		t.Fatalf("stock not restocked: %+v -> %+v", mn0, mn1)
 	}
-	ev := eventTypes(t, id)
-	if len(ev) != 3 || ev[0] != "created" || ev[1] != "paid" || ev[2] != "cancelled" {
-		t.Fatalf("events = %v", ev)
+	res := call(t, "GET", invURL+"/reservations/"+str(o["reservation_id"]), nil)
+	expect(t, res, 200, "")
+	if str(res.Body["status"]) != "released" {
+		t.Fatalf("reservation status = %v", res.Body["status"])
 	}
+	mustEvents(t, id, "created", "paid", "cancelled")
 }
 
 func TestF03_ShippedIsNotCancellable(t *testing.T) {
@@ -471,10 +505,14 @@ func TestF14_PayAnswerLostAfterCommit(t *testing.T) {
 	o := createOrder(t, ln{"DK-TB4", 2})
 	id := str(o["id"])
 	total := num(o["total_cents"])
-	// inventory-svc commits the reservation, but order-svc never gets the answer.
-	proxyMode.Store(3)
+	// inventory-svc commits the reservation, but order-svc never gets the answer
+	// to that first commit. The drop is one-shot: if the implementation retries,
+	// the retry is answered normally.
+	dropNextAnswer("/commit")
 	pr := call(t, "POST", orderURL+"/orders/"+id+"/pay", nil)
-	proxyMode.Store(0)
+	if !dropWasUsed() {
+		t.Fatalf("setup: pay never called POST /reservations/{id}/commit: %s", pr.Raw)
+	}
 	res := call(t, "GET", invURL+"/reservations/"+str(o["reservation_id"]), nil)
 	if str(res.Body["status"]) != "committed" {
 		t.Fatalf("setup: reservation should be committed by inventory-svc: %s", res.Raw)
@@ -541,7 +579,8 @@ func TestF16_CancelBodyMustBeJSONObject(t *testing.T) {
 	id := str(o["id"])
 	before := getOrder(t, id)
 	cb0 := stock(t, "CB-USBC-1M")
-	for _, body := range []string{"null", "[]", `"changed mind"`, "123", `{"reason":123}`, `{"reason":["a"]}`} {
+	for _, body := range []string{"null", "true", "[]", `"changed mind"`, "123", `{"reason":123}`, `{"reason":["a"]}`,
+		`{"reason":{}}`, `{"reason":true}`, `{"reason":"a"}{"reason":"b"}`} {
 		r := cancel(t, id, body)
 		if r.Status != 400 || r.errCode() != "VALIDATION_ERROR" {
 			t.Fatalf("body %s: want 400 VALIDATION_ERROR, got %d: %s", body, r.Status, r.Raw)
@@ -567,6 +606,14 @@ func TestF16_CancelBodyMustBeJSONObject(t *testing.T) {
 	o2 := createOrder(t, ln{"CB-USBC-1M", 1})
 	r2 := cancel(t, str(o2["id"]), map[string]any{"reason": strings.Repeat("e\u0301", 100)})
 	expect(t, r2, 200, "")
+
+	// A whitespace-only reason is trimmed to "".
+	o3 := createOrder(t, ln{"CB-USBC-1M", 1})
+	r3 := cancel(t, str(o3["id"]), `{"reason":"   "}`)
+	expect(t, r3, 200, "")
+	if str(r3.Body["status"]) != "cancelled" || str(r3.Body["cancel_reason"]) != "" {
+		t.Fatalf(`cancel with a whitespace-only reason: %s`, r3.Raw)
+	}
 }
 
 func TestF17_CancelResultIsStored(t *testing.T) {
@@ -587,5 +634,146 @@ func TestF17_CancelResultIsStored(t *testing.T) {
 		}
 		m, _ := os[0].(map[string]any)
 		sameOrder(t, fmt.Sprintf("paid=%v: GET /orders?customer_id after cancel", paid), r.Body, m)
+	}
+}
+
+func TestF18_ConcurrentInventoryRelease(t *testing.T) {
+	const n = 20
+	reserve := func(qty int) string {
+		t.Helper()
+		r := call(t, "POST", invURL+"/reservations", map[string]any{"order_id": "verifier-f18-" + newCustomer(), "lines": []ln{{"KB-ERGO-01", qty}, {"DK-TB4", 1}}})
+		expect(t, r, 201, "")
+		return str(r.Body["reservation_id"])
+	}
+	// 20 parallel releases of one hold, directly against inventory-svc: all 200,
+	// stock returned exactly once. Several rounds, active and committed holds.
+	for round := 0; round < 6; round++ {
+		committed := round%2 == 1
+		kb0, dk0 := stock(t, "KB-ERGO-01"), stock(t, "DK-TB4")
+		rid := reserve(2)
+		if committed {
+			expect(t, call(t, "POST", invURL+"/reservations/"+rid+"/commit", nil), 200, "")
+		}
+		var wg sync.WaitGroup
+		rs := make([]resp, n)
+		errs := make([]error, n)
+		start := make(chan struct{})
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				rs[i], errs[i] = do("POST", invURL+"/reservations/"+rid+"/release", nil)
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		for i := range rs {
+			if errs[i] != nil {
+				t.Fatalf("round %d (committed=%v): release #%d: %v", round, committed, i, errs[i])
+			}
+			if rs[i].Status != 200 || str(rs[i].Body["status"]) != "released" || str(rs[i].Body["reservation_id"]) != rid {
+				t.Fatalf("round %d (committed=%v): release #%d: want 200 with reservation_id %q and status released, got %d: %s", round, committed, i, rid, rs[i].Status, rs[i].Raw)
+			}
+		}
+		if kb1, dk1 := stock(t, "KB-ERGO-01"), stock(t, "DK-TB4"); kb1 != kb0 || dk1 != dk0 {
+			t.Fatalf("round %d (committed=%v): stock not returned exactly once: %+v -> %+v, %+v -> %+v", round, committed, kb0, kb1, dk0, dk1)
+		}
+	}
+	// commit and release of the same active hold at the same time: no 5xx, the
+	// hold ends released, and stock is back where it started (never negative).
+	for round := 0; round < 10; round++ {
+		kb0, dk0 := stock(t, "KB-ERGO-01"), stock(t, "DK-TB4")
+		rid := reserve(1)
+		var wg sync.WaitGroup
+		var cr, rr resp
+		var cerr, rerr error
+		start := make(chan struct{})
+		wg.Add(2)
+		go func() { defer wg.Done(); <-start; cr, cerr = do("POST", invURL+"/reservations/"+rid+"/commit", nil) }()
+		go func() { defer wg.Done(); <-start; rr, rerr = do("POST", invURL+"/reservations/"+rid+"/release", nil) }()
+		close(start)
+		wg.Wait()
+		if cerr != nil || rerr != nil {
+			t.Fatalf("round %d: transport error: commit=%v release=%v", round, cerr, rerr)
+		}
+		if rr.Status != 200 || str(rr.Body["status"]) != "released" {
+			t.Fatalf("round %d: release racing a commit: want 200 released, got %d: %s", round, rr.Status, rr.Raw)
+		}
+		// commit either ran first (200) or found the hold already released (409).
+		if cr.Status != 200 && !(cr.Status == 409 && cr.errCode() == "INVALID_STATE") {
+			t.Fatalf("round %d: commit racing a release: want 200 or 409 INVALID_STATE, got %d: %s", round, cr.Status, cr.Raw)
+		}
+		g := call(t, "GET", invURL+"/reservations/"+rid, nil)
+		expect(t, g, 200, "")
+		if str(g.Body["status"]) != "released" {
+			t.Fatalf("round %d: final reservation status %v", round, g.Body["status"])
+		}
+		kb1, dk1 := stock(t, "KB-ERGO-01"), stock(t, "DK-TB4")
+		if kb1 != kb0 || dk1 != dk0 {
+			t.Fatalf("round %d: stock wrong after commit/release race: %+v -> %+v, %+v -> %+v", round, kb0, kb1, dk0, dk1)
+		}
+		for _, it := range []item{kb1, dk1} {
+			if it.OnHand < 0 || it.Reserved < 0 || it.Available < 0 {
+				t.Fatalf("round %d: negative stock: %+v", round, it)
+			}
+		}
+	}
+}
+
+func TestF19_CancelAnswerLostAfterRelease(t *testing.T) {
+	for _, paid := range []bool{false, true} {
+		hs0 := stock(t, "HS-ANC-03")
+		o := createOrder(t, ln{"HS-ANC-03", 2})
+		id := str(o["id"])
+		total := num(o["total_cents"])
+		if paid {
+			pay(t, id)
+		}
+		before := getOrder(t, id)
+		// inventory-svc releases the hold, but order-svc never gets the answer to
+		// that first release. One-shot: a retry by the implementation is answered.
+		dropNextAnswer("/release")
+		r := cancel(t, id, map[string]any{"reason": "lost answer"})
+		if !dropWasUsed() {
+			t.Fatalf("paid=%v: setup: cancel never called POST /reservations/{id}/release: %s", paid, r.Raw)
+		}
+		res := call(t, "GET", invURL+"/reservations/"+str(o["reservation_id"]), nil)
+		if str(res.Body["status"]) != "released" {
+			t.Fatalf("paid=%v: setup: reservation should be released by inventory-svc: %s", paid, res.Raw)
+		}
+		switch r.Status {
+		case 502:
+			// No retry inside cancel: the order is wholly unchanged, no event.
+			expect(t, r, 502, "INVENTORY_UNAVAILABLE")
+			sameOrder(t, fmt.Sprintf("paid=%v: release answer lost", paid), before.Body, getOrder(t, id).Body)
+			if n := count(eventTypes(t, id), "cancelled"); n != 0 {
+				t.Fatalf("paid=%v: cancelled event recorded although cancel answered 502", paid)
+			}
+			// The client retries; inventory-svc already released, so stock must not come back twice.
+			r = cancel(t, id, map[string]any{"reason": "lost answer"})
+			expect(t, r, 200, "")
+		case 200:
+			// The implementation retried the release itself.
+		default:
+			t.Fatalf("paid=%v: cancel with a lost release answer: want 200 or 502, got %d: %s", paid, r.Status, r.Raw)
+		}
+		if str(r.Body["status"]) != "cancelled" {
+			t.Fatalf("paid=%v: status after cancel: %s", paid, r.Raw)
+		}
+		want := 0
+		if paid {
+			want = total
+		}
+		if v, ok := r.Body["refund_cents"]; !ok || num(v) != want {
+			t.Fatalf("paid=%v: refund_cents = %v, want %d", paid, r.Body["refund_cents"], want)
+		}
+		sameOrder(t, fmt.Sprintf("paid=%v: GET after cancel", paid), r.Body, getOrder(t, id).Body)
+		if n := count(eventTypes(t, id), "cancelled"); n != 1 {
+			t.Fatalf("paid=%v: want exactly 1 cancelled event, got %d", paid, n)
+		}
+		if hs1 := stock(t, "HS-ANC-03"); hs1 != hs0 {
+			t.Fatalf("paid=%v: stock not returned exactly once: %+v -> %+v", paid, hs0, hs1)
+		}
 	}
 }

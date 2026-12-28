@@ -159,6 +159,20 @@ func TestR09_InventoryAndOrderContract(t *testing.T) {
 	}
 	expect(t, call(t, "GET", invURL+"/reservations/res-does-not-exist", nil), 404, "NOT_FOUND")
 	expect(t, call(t, "POST", invURL+"/reservations/"+rid+"/commit", nil), 200, "")
+	dkc := stock(t, "DK-TB4")
+	if dkc.OnHand != dk0.OnHand-3 || dkc.Reserved != dk0.Reserved {
+		t.Fatalf("commit did not deduct the held units: %+v -> %+v", dk0, dkc)
+	}
+	// Committing again is a no-op (no second deduction); an unknown hold is 404.
+	again := call(t, "POST", invURL+"/reservations/"+rid+"/commit", nil)
+	expect(t, again, 200, "")
+	if str(again.Body["status"]) != "committed" {
+		t.Fatalf("repeat commit: %s", again.Raw)
+	}
+	if dk3 := stock(t, "DK-TB4"); dk3 != dkc {
+		t.Fatalf("repeat commit deducted again: %+v -> %+v", dkc, dk3)
+	}
+	expect(t, call(t, "POST", invURL+"/reservations/res-does-not-exist/commit", nil), 404, "NOT_FOUND")
 
 	// Duplicate lines whose sum exceeds what is available are refused as a whole.
 	cb := stock(t, "CB-USBC-1M")

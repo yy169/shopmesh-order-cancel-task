@@ -51,7 +51,7 @@
 |---|---|
 | `pending_payment` | 200，释放预留，`refund_cents = 0` |
 | `paid` | 200，回补库存，`refund_cents = total_cents` |
-| `cancelled` | 200，**原样返回**（不改 `cancelled_at`、`cancel_reason`，不再回补，不再记事件） |
+| `cancelled` | 200，**原样返回**（不改 `cancelled_at`、`cancel_reason`、`refund_cents`、`updated_at`，不再回补，不再记事件） |
 | `shipped` | `409 ORDER_NOT_CANCELLABLE`，订单与库存都不变 |
 | 不存在 | `404 NOT_FOUND` |
 
@@ -60,7 +60,7 @@
 - `status: "cancelled"`
 - `cancel_reason`：去掉首尾空白后的原因（未提供时可为空字符串或省略）
 - `cancelled_at`：RFC 3339 时间（非空）
-- `refund_cents`：整数（未支付为 0，已支付为订单总额）
+- `refund_cents`：整数（未支付为 0，已支付为订单总额）；**不可省略**，未支付时也必须显式返回 `0`（不要用 `omitempty`）
 
 并在事件流里追加**恰好一个** `cancelled` 事件。
 
