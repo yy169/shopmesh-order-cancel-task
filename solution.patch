@@ -1,0 +1,356 @@
+diff -ruN workspace/internal/inventory/http.go solution/internal/inventory/http.go
+--- workspace/internal/inventory/http.go	2026-12-28 10:15:20.064765963 +0000
++++ solution/internal/inventory/http.go	2026-12-28 10:15:20.150320243 +0000
+@@ -77,6 +77,14 @@
+ 		}
+ 		httpx.WriteJSON(w, http.StatusOK, res)
+ 	})
++	mux.HandleFunc("POST /reservations/{id}/release", func(w http.ResponseWriter, r *http.Request) {
++		res, err := s.Release(r.PathValue("id"))
++		if err != nil {
++			writeErr(w, err)
++			return
++		}
++		httpx.WriteJSON(w, http.StatusOK, res)
++	})
+ 	return mux
+ }
+ 
+diff -ruN workspace/internal/inventory/release_test.go solution/internal/inventory/release_test.go
+--- workspace/internal/inventory/release_test.go	1970-01-01 00:00:00.000000000 +0000
++++ solution/internal/inventory/release_test.go	2026-12-28 10:15:20.152837317 +0000
+@@ -0,0 +1,33 @@
++package inventory
++
++import (
++	"errors"
++	"testing"
++)
++
++func TestReleaseActiveAndCommittedOnce(t *testing.T) {
++	s := NewStore(seed())
++	r, _, _ := s.Reserve("o1", []Line{{"A", 2}})
++	for i := 0; i < 2; i++ {
++		got, err := s.Release(r.ID)
++		if err != nil || got.Status != StatusReleased || got.ReleasedFrom != StatusActive {
++			t.Fatalf("release %d: %+v %v", i, got, err)
++		}
++	}
++	if a, _ := s.Item("A"); a.Reserved != 0 || a.OnHand != 5 {
++		t.Fatalf("after active release: %+v", a)
++	}
++	if _, err := s.Commit(r.ID); !errors.Is(err, ErrInvalidState) {
++		t.Fatalf("commit after release: %v", err)
++	}
++	r2, _, _ := s.Reserve("o2", []Line{{"A", 3}})
++	s.Commit(r2.ID)
++	s.Release(r2.ID)
++	s.Release(r2.ID)
++	if a, _ := s.Item("A"); a.Reserved != 0 || a.OnHand != 5 {
++		t.Fatalf("after committed release: %+v", a)
++	}
++	if _, err := s.Release("nope"); !errors.Is(err, ErrNotFound) {
++		t.Fatalf("want ErrNotFound, got %v", err)
++	}
++}
+diff -ruN workspace/internal/inventory/store.go solution/internal/inventory/store.go
+--- workspace/internal/inventory/store.go	2026-12-28 10:15:20.198628748 +0000
++++ solution/internal/inventory/store.go	2026-12-28 10:15:20.219185827 +0000
+@@ -16,6 +16,7 @@
+ const (
+ 	StatusActive    = "active"    // stock is held (reserved), not yet deducted
+ 	StatusCommitted = "committed" // stock has been deducted from on_hand
++	StatusReleased  = "released"  // the reservation was undone and stock returned
+ )
+ 
+ var (
+@@ -51,6 +52,9 @@
+ 	Status    string    `json:"status"`
+ 	CreatedAt time.Time `json:"created_at"`
+ 	UpdatedAt time.Time `json:"updated_at"`
++	// ReleasedFrom records the status the reservation had when it was released
++	// ("active" or "committed"), so callers can tell a hold-drop from a restock.
++	ReleasedFrom string `json:"released_from,omitempty"`
+ }
+ 
+ // Store is an in-memory, concurrency-safe inventory.
+@@ -220,3 +224,34 @@
+ 		return Reservation{}, fmt.Errorf("%w: reservation is %s", ErrInvalidState, r.Status)
+ 	}
+ }
++
++// Release undoes a reservation and returns its stock exactly once:
++//   - active    -> released: the hold is dropped (reserved -= qty)
++//   - committed -> released: the deducted stock is restocked (on_hand += qty)
++//   - released  -> no-op, returns the reservation unchanged (idempotent)
++func (s *Store) Release(id string) (Reservation, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	r, ok := s.res[id]
++	if !ok {
++		return Reservation{}, ErrNotFound
++	}
++	switch r.Status {
++	case StatusReleased:
++		return copyRes(r), nil
++	case StatusActive:
++		for _, l := range r.Lines {
++			s.items[l.SKU].Reserved -= l.Qty
++		}
++	case StatusCommitted:
++		for _, l := range r.Lines {
++			s.items[l.SKU].OnHand += l.Qty
++		}
++	default:
++		return Reservation{}, fmt.Errorf("%w: reservation is %s", ErrInvalidState, r.Status)
++	}
++	r.ReleasedFrom = r.Status
++	r.Status = StatusReleased
++	r.UpdatedAt = s.now().UTC()
++	return copyRes(r), nil
++}
+diff -ruN workspace/internal/order/cancel_test.go solution/internal/order/cancel_test.go
+--- workspace/internal/order/cancel_test.go	1970-01-01 00:00:00.000000000 +0000
++++ solution/internal/order/cancel_test.go	2026-12-28 10:15:20.161962634 +0000
+@@ -0,0 +1,84 @@
++package order
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"sync"
++	"testing"
++)
++
++func TestCancelPendingAndPaid(t *testing.T) {
++	svc, inv := newTestService(t)
++	ctx := context.Background()
++	o, _ := svc.Create(ctx, "c1", []Line{{"A", 4}})
++	o, err := svc.Cancel(ctx, o.ID, "  no longer needed ")
++	if err != nil || o.Status != StatusCancelled || o.CancelReason != "no longer needed" || o.RefundCents != 0 || o.CancelledAt == nil {
++		t.Fatalf("cancel pending: %+v %v", o, err)
++	}
++	if a, _ := inv.Item("A"); a.Reserved != 0 || a.OnHand != 10 {
++		t.Fatalf("stock: %+v", a)
++	}
++	p, _ := svc.Create(ctx, "c1", []Line{{"A", 2}})
++	svc.Pay(ctx, p.ID)
++	p, err = svc.Cancel(ctx, p.ID, "")
++	if err != nil || p.RefundCents != 2000 {
++		t.Fatalf("cancel paid: %+v %v", p, err)
++	}
++	if a, _ := inv.Item("A"); a.OnHand != 10 {
++		t.Fatalf("restock: %+v", a)
++	}
++}
++
++func TestCancelRules(t *testing.T) {
++	svc, _ := newTestService(t)
++	ctx := context.Background()
++	if _, err := svc.Cancel(ctx, "missing", ""); !errors.Is(err, ErrNotFound) {
++		t.Fatalf("want ErrNotFound, got %v", err)
++	}
++	o, _ := svc.Create(ctx, "c1", []Line{{"A", 1}})
++	if _, err := svc.Cancel(ctx, o.ID, strings.Repeat("x", 201)); !errors.Is(err, ErrValidation) {
++		t.Fatalf("want ErrValidation, got %v", err)
++	}
++	svc.Pay(ctx, o.ID)
++	svc.Ship(o.ID)
++	if _, err := svc.Cancel(ctx, o.ID, ""); !errors.Is(err, ErrNotCancellable) {
++		t.Fatalf("want ErrNotCancellable, got %v", err)
++	}
++}
++
++func TestCancelConcurrentOnce(t *testing.T) {
++	svc, inv := newTestService(t)
++	ctx := context.Background()
++	o, _ := svc.Create(ctx, "c1", []Line{{"A", 3}})
++	svc.Pay(ctx, o.ID)
++	var wg sync.WaitGroup
++	for i := 0; i < 20; i++ {
++		wg.Add(1)
++		go func() { defer wg.Done(); svc.Cancel(ctx, o.ID, "") }()
++	}
++	wg.Wait()
++	got, _ := svc.Get(o.ID)
++	n := 0
++	for _, e := range got.Events() {
++		if e.Type == "cancelled" {
++			n++
++		}
++	}
++	if a, _ := inv.Item("A"); a.OnHand != 10 || n != 1 {
++		t.Fatalf("stock %+v, cancelled events %d", a, n)
++	}
++}
++
++func TestCancelInventoryDown(t *testing.T) {
++	svc, _ := newTestService(t)
++	ctx := context.Background()
++	o, _ := svc.Create(ctx, "c1", []Line{{"A", 1}})
++	svc.inv = NewInventoryClient("http://127.0.0.1:1")
++	if _, err := svc.Cancel(ctx, o.ID, ""); !errors.Is(err, ErrInventoryUnavailable) {
++		t.Fatalf("want ErrInventoryUnavailable, got %v", err)
++	}
++	if got, _ := svc.Get(o.ID); got.Status != StatusPendingPayment {
++		t.Fatalf("order changed: %+v", got)
++	}
++}
+diff -ruN workspace/internal/order/client.go solution/internal/order/client.go
+--- workspace/internal/order/client.go	2026-12-28 10:15:20.202893207 +0000
++++ solution/internal/order/client.go	2026-12-28 10:15:20.227223570 +0000
+@@ -102,3 +102,8 @@
+ func (c *InventoryClient) Commit(ctx context.Context, reservationID string) (ReservationInfo, error) {
+ 	return c.do(ctx, http.MethodPost, "/reservations/"+reservationID+"/commit", nil)
+ }
++
++// Release returns a reservation's stock (idempotent on the inventory side).
++func (c *InventoryClient) Release(ctx context.Context, reservationID string) (ReservationInfo, error) {
++	return c.do(ctx, http.MethodPost, "/reservations/"+reservationID+"/release", nil)
++}
+diff -ruN workspace/internal/order/http.go solution/internal/order/http.go
+--- workspace/internal/order/http.go	2026-12-28 10:15:20.079565665 +0000
++++ solution/internal/order/http.go	2026-12-28 10:15:20.166359513 +0000
+@@ -68,6 +68,21 @@
+ 		}
+ 		httpx.WriteJSON(w, http.StatusOK, o)
+ 	})
++	mux.HandleFunc("POST /orders/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
++		var req struct {
++			Reason string `json:"reason"`
++		}
++		if err := httpx.DecodeJSON(r, &req, true); err != nil {
++			httpx.WriteError(w, http.StatusBadRequest, "VALIDATION_ERROR", "invalid JSON body: "+err.Error())
++			return
++		}
++		o, err := s.Cancel(r.Context(), r.PathValue("id"), req.Reason)
++		if err != nil {
++			writeErr(w, err)
++			return
++		}
++		httpx.WriteJSON(w, http.StatusOK, o)
++	})
+ 	return mux
+ }
+ 
+@@ -81,6 +96,8 @@
+ 		httpx.WriteError(w, http.StatusBadRequest, "UNKNOWN_SKU", err.Error())
+ 	case errors.Is(err, ErrInsufficient):
+ 		httpx.WriteError(w, http.StatusConflict, "INSUFFICIENT_STOCK", err.Error())
++	case errors.Is(err, ErrNotCancellable):
++		httpx.WriteError(w, http.StatusConflict, "ORDER_NOT_CANCELLABLE", err.Error())
+ 	case errors.Is(err, ErrInvalidState):
+ 		httpx.WriteError(w, http.StatusConflict, "INVALID_STATE", err.Error())
+ 	case errors.Is(err, ErrInventoryUnavailable):
+diff -ruN workspace/internal/order/service.go solution/internal/order/service.go
+--- workspace/internal/order/service.go	2026-12-28 10:15:20.083624317 +0000
++++ solution/internal/order/service.go	2026-12-28 10:15:20.224901948 +0000
+@@ -8,20 +8,23 @@
+ 	"strings"
+ 	"sync"
+ 	"time"
++	"unicode/utf8"
+ )
+ 
+ var (
+-	ErrNotFound     = errors.New("order not found")
+-	ErrValidation   = errors.New("validation error")
+-	ErrUnknownSKU   = errors.New("unknown sku")
+-	ErrInsufficient = errors.New("insufficient stock")
+-	ErrInvalidState = errors.New("invalid state")
++	ErrNotFound       = errors.New("order not found")
++	ErrValidation     = errors.New("validation error")
++	ErrUnknownSKU     = errors.New("unknown sku")
++	ErrInsufficient   = errors.New("insufficient stock")
++	ErrInvalidState   = errors.New("invalid state")
++	ErrNotCancellable = errors.New("order not cancellable")
+ )
+ 
+ // Inventory is what the service needs from inventory-svc.
+ type Inventory interface {
+ 	Reserve(ctx context.Context, orderID string, lines []Line) (ReservationInfo, error)
+ 	Commit(ctx context.Context, reservationID string) (ReservationInfo, error)
++	Release(ctx context.Context, reservationID string) (ReservationInfo, error)
+ }
+ 
+ // Service holds the order use cases.
+@@ -148,6 +151,46 @@
+ 	s.store.Put(o)
+ 	return o, nil
+ }
++
++// MaxCancelReasonRunes bounds the free-text cancel reason.
++const MaxCancelReasonRunes = 200
++
++// Cancel cancels a pending_payment or paid order and returns its stock.
++// The order is only changed after inventory confirmed the release, so a failed
++// release leaves the order exactly as it was. Cancelling a cancelled order is
++// a no-op that returns it unchanged.
++func (s *Service) Cancel(ctx context.Context, id, reason string) (Order, error) {
++	reason = strings.TrimSpace(reason)
++	if utf8.RuneCountInString(reason) > MaxCancelReasonRunes {
++		return Order{}, fmt.Errorf("%w: reason must be at most %d characters", ErrValidation, MaxCancelReasonRunes)
++	}
++	defer s.lock(id)()
++	o, ok := s.store.Get(id)
++	if !ok {
++		return Order{}, ErrNotFound
++	}
++	switch o.Status {
++	case StatusCancelled:
++		return o, nil
++	case StatusPendingPayment, StatusPaid:
++	default:
++		return Order{}, fmt.Errorf("%w: order is %s", ErrNotCancellable, o.Status)
++	}
++	if _, err := s.inv.Release(ctx, o.ReservationID); err != nil {
++		return Order{}, mapInventoryErr(err)
++	}
++	now := s.now().UTC()
++	if o.Status == StatusPaid {
++		o.RefundCents = o.TotalCents
++	}
++	o.Status = StatusCancelled
++	o.CancelReason = reason
++	o.CancelledAt = &now
++	o.UpdatedAt = now
++	o.events = append(o.events, Event{Type: "cancelled", At: now})
++	s.store.Put(o)
++	return o, nil
++}
+ 
+ func mapInventoryErr(err error) error {
+ 	var ie *InventoryError
+diff -ruN workspace/internal/order/store.go solution/internal/order/store.go
+--- workspace/internal/order/store.go	2026-12-28 10:15:20.197460879 +0000
++++ solution/internal/order/store.go	2026-12-28 10:15:20.227361886 +0000
+@@ -14,6 +14,7 @@
+ 	StatusPendingPayment = "pending_payment"
+ 	StatusPaid           = "paid"
+ 	StatusShipped        = "shipped"
++	StatusCancelled      = "cancelled"
+ )
+ 
+ // OrderLine is one priced line of an order.
+@@ -39,6 +40,9 @@
+ 	ReservationID string      `json:"reservation_id"`
+ 	CreatedAt     time.Time   `json:"created_at"`
+ 	UpdatedAt     time.Time   `json:"updated_at"`
++	CancelReason  string      `json:"cancel_reason,omitempty"`
++	CancelledAt   *time.Time  `json:"cancelled_at,omitempty"`
++	RefundCents   int64       `json:"refund_cents"`
+ 	events        []Event
+ }
+ 
+@@ -46,6 +50,10 @@
+ 	c := *o
+ 	c.Lines = append([]OrderLine(nil), o.Lines...)
+ 	c.events = append([]Event(nil), o.events...)
++	if o.CancelledAt != nil {
++		t := *o.CancelledAt
++		c.CancelledAt = &t
++	}
+ 	return c
+ }
+ 

@@ -1,0 +1,266 @@
+// Package verifier is a black-box acceptance suite for the shopmesh task.
+// It builds ./cmd/inventory-svc and ./cmd/order-svc from $WORKSPACE, starts
+// them on free ports with the verifier's own seed data, and talks to them only
+// over HTTP. Inventory state is always read from inventory-svc directly.
+package verifier
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+var (
+	orderURL string
+	invURL   string
+	// proxyMode controls the proxy between order-svc and inventory-svc:
+	// 0 = forward, 1 = answer 503, 2 = drop the connection.
+	proxyMode atomic.Int32
+	// proxyDelayMS delays every forwarded request, to widen race windows.
+	proxyDelayMS atomic.Int32
+	client       = &http.Client{Timeout: 10 * time.Second}
+)
+
+func freePort() (string, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	defer l.Close()
+	return l.Addr().String(), nil
+}
+
+func waitHealthy(base string) error {
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := client.Get(base + "/healthz")
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == 200 {
+				return nil
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("%s did not become healthy", base)
+}
+
+func TestMain(m *testing.M) {
+	os.Exit(run(m))
+}
+
+func run(m *testing.M) int {
+	ws := os.Getenv("WORKSPACE")
+	if ws == "" {
+		fmt.Fprintln(os.Stderr, "WORKSPACE must point at the workspace to verify")
+		return 2
+	}
+	ws, _ = filepath.Abs(ws)
+	fixtures, _ := filepath.Abs("fixtures")
+	bin, err := os.MkdirTemp("", "shopmesh-bin-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	defer os.RemoveAll(bin)
+	for _, name := range []string{"inventory-svc", "order-svc"} {
+		cmd := exec.Command("go", "build", "-o", filepath.Join(bin, name), "./cmd/"+name)
+		cmd.Dir = ws
+		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+		if err := cmd.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "build %s failed: %v\n", name, err)
+			return 2
+		}
+	}
+
+	invAddr, _ := freePort()
+	ordAddr, _ := freePort()
+	invURL = "http://" + invAddr
+	orderURL = "http://" + ordAddr
+
+	logDir := os.Getenv("SERVICE_LOG_DIR")
+	if logDir == "" {
+		logDir = bin
+	}
+	start := func(name string, env ...string) (*exec.Cmd, error) {
+		cmd := exec.Command(filepath.Join(bin, name))
+		cmd.Dir = ws
+		cmd.Env = append(os.Environ(), env...)
+		f, _ := os.Create(filepath.Join(logDir, name+".log"))
+		cmd.Stdout, cmd.Stderr = f, f
+		return cmd, cmd.Start()
+	}
+	inv, err := start("inventory-svc", "INVENTORY_ADDR="+invAddr, "INVENTORY_FILE="+filepath.Join(fixtures, "inventory.json"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	defer inv.Process.Kill()
+	if err := waitHealthy(invURL); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+
+	// Proxy between order-svc and inventory-svc, so tests can simulate an outage.
+	target, _ := url.Parse(invURL)
+	rp := httputil.NewSingleHostReverseProxy(target)
+	proxy := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if d := proxyDelayMS.Load(); d > 0 {
+			time.Sleep(time.Duration(d) * time.Millisecond)
+		}
+		switch proxyMode.Load() {
+		case 1:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			io.WriteString(w, `{"error":{"code":"UNAVAILABLE","message":"injected outage"}}`)
+			return
+		case 2:
+			if hj, ok := w.(http.Hijacker); ok {
+				if c, _, err := hj.Hijack(); err == nil {
+					c.Close()
+					return
+				}
+			}
+		}
+		rp.ServeHTTP(w, r)
+	})}
+	pl, _ := net.Listen("tcp", "127.0.0.1:0")
+	go proxy.Serve(pl)
+	defer proxy.Shutdown(context.Background())
+
+	ord, err := start("order-svc", "ORDER_ADDR="+ordAddr, "INVENTORY_URL=http://"+pl.Addr().String(), "CATALOG_FILE="+filepath.Join(fixtures, "catalog.json"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	defer ord.Process.Kill()
+	if err := waitHealthy(orderURL); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	return m.Run()
+}
+
+// ---- HTTP helpers ----
+
+type resp struct {
+	Status int
+	Body   map[string]any
+	Raw    string
+}
+
+func (r resp) errCode() string {
+	if e, ok := r.Body["error"].(map[string]any); ok {
+		s, _ := e["code"].(string)
+		return s
+	}
+	return ""
+}
+
+func call(t *testing.T, method, u string, body any) resp {
+	t.Helper()
+	var rdr io.Reader
+	switch b := body.(type) {
+	case nil:
+	case string:
+		rdr = bytes.NewBufferString(b)
+	default:
+		j, _ := json.Marshal(b)
+		rdr = bytes.NewReader(j)
+	}
+	req, _ := http.NewRequest(method, u, rdr)
+	if rdr != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	hr, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, u, err)
+	}
+	defer hr.Body.Close()
+	raw, _ := io.ReadAll(hr.Body)
+	out := resp{Status: hr.StatusCode, Raw: string(raw)}
+	_ = json.Unmarshal(raw, &out.Body)
+	return out
+}
+
+func expect(t *testing.T, r resp, status int, code string) {
+	t.Helper()
+	if r.Status != status {
+		t.Fatalf("want HTTP %d, got %d: %s", status, r.Status, r.Raw)
+	}
+	if code != "" && r.errCode() != code {
+		t.Fatalf("want error code %q, got %q: %s", code, r.errCode(), r.Raw)
+	}
+}
+
+type item struct{ OnHand, Reserved, Available int }
+
+func stock(t *testing.T, sku string) item {
+	t.Helper()
+	r := call(t, "GET", invURL+"/items/"+sku, nil)
+	expect(t, r, 200, "")
+	return item{num(r.Body["on_hand"]), num(r.Body["reserved"]), num(r.Body["available"])}
+}
+
+func num(v any) int {
+	f, _ := v.(float64)
+	return int(f)
+}
+
+func str(v any) string { s, _ := v.(string); return s }
+
+type ln struct {
+	SKU string `json:"sku"`
+	Qty int    `json:"qty"`
+}
+
+var custSeq atomic.Int32
+
+func newCustomer() string { return fmt.Sprintf("cust-%d-%d", time.Now().UnixNano(), custSeq.Add(1)) }
+
+func createOrder(t *testing.T, lines ...ln) map[string]any {
+	t.Helper()
+	r := call(t, "POST", orderURL+"/orders", map[string]any{"customer_id": newCustomer(), "lines": lines})
+	expect(t, r, 201, "")
+	return r.Body
+}
+
+func pay(t *testing.T, id string) {
+	t.Helper()
+	expect(t, call(t, "POST", orderURL+"/orders/"+id+"/pay", nil), 200, "")
+}
+
+func eventTypes(t *testing.T, id string) []string {
+	t.Helper()
+	r := call(t, "GET", orderURL+"/orders/"+id+"/events", nil)
+	expect(t, r, 200, "")
+	var out []string
+	evs, _ := r.Body["events"].([]any)
+	for _, e := range evs {
+		m, _ := e.(map[string]any)
+		out = append(out, str(m["type"]))
+	}
+	return out
+}
+
+func count(xs []string, x string) int {
+	n := 0
+	for _, v := range xs {
+		if v == x {
+			n++
+		}
+	}
+	return n
+}

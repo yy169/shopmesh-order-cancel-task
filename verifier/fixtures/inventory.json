@@ -1,0 +1,9 @@
+[
+  {"sku": "KB-ERGO-01", "name": "Ergonomic split keyboard", "on_hand": 40},
+  {"sku": "MS-WL-02", "name": "Wireless mouse", "on_hand": 120},
+  {"sku": "MN-27-4K", "name": "27-inch 4K monitor", "on_hand": 15},
+  {"sku": "CB-USBC-1M", "name": "USB-C cable 1 m", "on_hand": 500},
+  {"sku": "DK-TB4", "name": "Thunderbolt 4 dock", "on_hand": 8},
+  {"sku": "HS-ANC-03", "name": "Noise-cancelling headset", "on_hand": 25},
+  {"sku": "LT-DESK-01", "name": "LED desk lamp", "on_hand": 3}
+]
