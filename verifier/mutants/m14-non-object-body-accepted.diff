@@ -1,0 +1,12 @@
+diff -ruN -x '*_test.go' a/solution/internal/httpx/httpx.go b/variant/internal/httpx/httpx.go
+--- a/solution/internal/httpx/httpx.go
++++ b/variant/internal/httpx/httpx.go
+@@ -61,7 +61,7 @@
+ 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+ 		return errors.New("unexpected data after the JSON object")
+ 	}
+-	if raw = bytes.TrimSpace(raw); len(raw) == 0 || raw[0] != '{' {
++	if raw = bytes.TrimSpace(raw); len(raw) == 0 {
+ 		return errors.New("request body must be a JSON object")
+ 	}
+ 	return json.Unmarshal(raw, v)

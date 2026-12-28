@@ -1,0 +1,11 @@
+diff -ruN -x '*_test.go' a/solution/internal/order/service.go b/variant/internal/order/service.go
+--- a/solution/internal/order/service.go
++++ b/variant/internal/order/service.go
+@@ -167,7 +167,6 @@
+ 	if _, ok := s.store.Get(id); !ok {
+ 		return Order{}, ErrNotFound
+ 	}
+-	defer s.lock(id)()
+ 	o, ok := s.store.Get(id)
+ 	if !ok {
+ 		return Order{}, ErrNotFound

@@ -1,0 +1,13 @@
+diff -ruN -x '*_test.go' a/solution/internal/order/service.go b/variant/internal/order/service.go
+--- a/solution/internal/order/service.go
++++ b/variant/internal/order/service.go
+@@ -185,9 +185,6 @@
+ 	if o.Status != StatusPendingPayment && o.Status != StatusPaid {
+ 		return Order{}, fmt.Errorf("%w: order is %s", ErrNotCancellable, o.Status)
+ 	}
+-	if _, err := s.inv.Release(ctx, o.ReservationID); err != nil {
+-		return Order{}, mapInventoryErr(err)
+-	}
+ 	now := s.now().UTC()
+ 	if o.Status == StatusPaid {
+ 		o.RefundCents = o.TotalCents

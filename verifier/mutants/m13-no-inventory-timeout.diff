@@ -1,0 +1,12 @@
+diff -ruN -x '*_test.go' a/solution/internal/order/client.go b/variant/internal/order/client.go
+--- a/solution/internal/order/client.go
++++ b/variant/internal/order/client.go
+@@ -48,7 +48,7 @@
+ func NewInventoryClient(baseURL string) *InventoryClient {
+ 	return &InventoryClient{
+ 		BaseURL: strings.TrimRight(baseURL, "/"),
+-		HTTP:    &http.Client{Timeout: 3 * time.Second},
++		HTTP:    &http.Client{Timeout: 0 * time.Second},
+ 	}
+ }
+ 

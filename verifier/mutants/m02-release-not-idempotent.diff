@@ -1,0 +1,14 @@
+diff -ruN -x '*_test.go' a/solution/internal/inventory/store.go b/variant/internal/inventory/store.go
+--- a/solution/internal/inventory/store.go
++++ b/variant/internal/inventory/store.go
+@@ -237,9 +237,7 @@
+ 		return Reservation{}, ErrNotFound
+ 	}
+ 	switch r.Status {
+-	case StatusReleased:
+-		return copyRes(r), nil
+-	case StatusActive:
++	case StatusReleased, StatusActive:
+ 		for _, l := range r.Lines {
+ 			s.items[l.SKU].Reserved -= l.Qty
+ 		}

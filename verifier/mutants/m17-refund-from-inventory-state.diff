@@ -1,0 +1,33 @@
+diff -ruN -x '*_test.go' a/solution/internal/order/client.go b/variant/internal/order/client.go
+--- a/solution/internal/order/client.go
++++ b/variant/internal/order/client.go
+@@ -34,8 +34,9 @@
+ 
+ // ReservationInfo is the part of an inventory reservation the order service uses.
+ type ReservationInfo struct {
+-	ID     string `json:"reservation_id"`
+-	Status string `json:"status"`
++	ID           string `json:"reservation_id"`
++	Status       string `json:"status"`
++	ReleasedFrom string `json:"released_from"`
+ }
+ 
+ // InventoryClient talks to inventory-svc over HTTP.
+diff -ruN -x '*_test.go' a/solution/internal/order/service.go b/variant/internal/order/service.go
+--- a/solution/internal/order/service.go
++++ b/variant/internal/order/service.go
+@@ -185,11 +185,12 @@
+ 	if o.Status != StatusPendingPayment && o.Status != StatusPaid {
+ 		return Order{}, fmt.Errorf("%w: order is %s", ErrNotCancellable, o.Status)
+ 	}
+-	if _, err := s.inv.Release(ctx, o.ReservationID); err != nil {
++	rel, err := s.inv.Release(ctx, o.ReservationID)
++	if err != nil {
+ 		return Order{}, mapInventoryErr(err)
+ 	}
+ 	now := s.now().UTC()
+-	if o.Status == StatusPaid {
++	if rel.ReleasedFrom == "committed" {
+ 		o.RefundCents = o.TotalCents
+ 	}
+ 	o.Status = StatusCancelled

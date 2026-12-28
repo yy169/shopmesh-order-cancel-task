@@ -1,16 +1,26 @@
 diff -ruN workspace/internal/httpx/httpx.go solution/internal/httpx/httpx.go
---- workspace/internal/httpx/httpx.go	2026-12-28 10:51:56.519885156 +0000
-+++ solution/internal/httpx/httpx.go	2026-12-28 10:51:56.546745519 +0000
-@@ -44,3 +44,19 @@
+--- workspace/internal/httpx/httpx.go
++++ solution/internal/httpx/httpx.go
+@@ -2,6 +2,7 @@
+ package httpx
+ 
+ import (
++	"bytes"
+ 	"encoding/json"
+ 	"errors"
+ 	"io"
+@@ -44,3 +45,24 @@
  	}
  	return nil
  }
 +
-+// DecodeJSONLenient decodes an optional JSON object body: an empty body is the
-+// zero value, unknown fields are ignored, and anything after the object is an error.
++// DecodeJSONLenient decodes an optional JSON object body: an empty body leaves
++// v at its zero value and unknown fields are ignored. Anything that is not a
++// single JSON object (null, an array, a string, data after the object) is an error.
 +func DecodeJSONLenient(r *http.Request, v any) error {
 +	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
-+	if err := dec.Decode(v); err != nil {
++	var raw json.RawMessage
++	if err := dec.Decode(&raw); err != nil {
 +		if errors.Is(err, io.EOF) {
 +			return nil
 +		}
@@ -19,11 +29,14 @@ diff -ruN workspace/internal/httpx/httpx.go solution/internal/httpx/httpx.go
 +	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 +		return errors.New("unexpected data after the JSON object")
 +	}
-+	return nil
++	if raw = bytes.TrimSpace(raw); len(raw) == 0 || raw[0] != '{' {
++		return errors.New("request body must be a JSON object")
++	}
++	return json.Unmarshal(raw, v)
 +}
 diff -ruN workspace/internal/inventory/http.go solution/internal/inventory/http.go
---- workspace/internal/inventory/http.go	2026-12-28 10:51:56.415935644 +0000
-+++ solution/internal/inventory/http.go	2026-12-28 10:51:56.475598457 +0000
+--- workspace/internal/inventory/http.go
++++ solution/internal/inventory/http.go
 @@ -77,6 +77,14 @@
  		}
  		httpx.WriteJSON(w, http.StatusOK, res)
@@ -40,8 +53,8 @@ diff -ruN workspace/internal/inventory/http.go solution/internal/inventory/http.
  }
  
 diff -ruN workspace/internal/inventory/release_test.go solution/internal/inventory/release_test.go
---- workspace/internal/inventory/release_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ solution/internal/inventory/release_test.go	2026-12-28 10:51:56.477317628 +0000
+--- workspace/internal/inventory/release_test.go
++++ solution/internal/inventory/release_test.go
 @@ -0,0 +1,33 @@
 +package inventory
 +
@@ -77,8 +90,8 @@ diff -ruN workspace/internal/inventory/release_test.go solution/internal/invento
 +	}
 +}
 diff -ruN workspace/internal/inventory/store.go solution/internal/inventory/store.go
---- workspace/internal/inventory/store.go	2026-12-28 10:51:56.522029652 +0000
-+++ solution/internal/inventory/store.go	2026-12-28 10:51:56.545146462 +0000
+--- workspace/internal/inventory/store.go
++++ solution/internal/inventory/store.go
 @@ -16,6 +16,7 @@
  const (
  	StatusActive    = "active"    // stock is held (reserved), not yet deducted
@@ -133,8 +146,8 @@ diff -ruN workspace/internal/inventory/store.go solution/internal/inventory/stor
 +	return copyRes(r), nil
 +}
 diff -ruN workspace/internal/order/cancel_test.go solution/internal/order/cancel_test.go
---- workspace/internal/order/cancel_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ solution/internal/order/cancel_test.go	2026-12-28 10:51:56.485078883 +0000
+--- workspace/internal/order/cancel_test.go
++++ solution/internal/order/cancel_test.go
 @@ -0,0 +1,103 @@
 +package order
 +
@@ -240,8 +253,8 @@ diff -ruN workspace/internal/order/cancel_test.go solution/internal/order/cancel
 +	}
 +}
 diff -ruN workspace/internal/order/client.go solution/internal/order/client.go
---- workspace/internal/order/client.go	2026-12-28 10:51:56.526792098 +0000
-+++ solution/internal/order/client.go	2026-12-28 10:51:56.552287367 +0000
+--- workspace/internal/order/client.go
++++ solution/internal/order/client.go
 @@ -102,3 +102,8 @@
  func (c *InventoryClient) Commit(ctx context.Context, reservationID string) (ReservationInfo, error) {
  	return c.do(ctx, http.MethodPost, "/reservations/"+reservationID+"/commit", nil)
@@ -252,8 +265,8 @@ diff -ruN workspace/internal/order/client.go solution/internal/order/client.go
 +	return c.do(ctx, http.MethodPost, "/reservations/"+reservationID+"/release", nil)
 +}
 diff -ruN workspace/internal/order/http.go solution/internal/order/http.go
---- workspace/internal/order/http.go	2026-12-28 10:51:56.425828871 +0000
-+++ solution/internal/order/http.go	2026-12-28 10:51:56.489283881 +0000
+--- workspace/internal/order/http.go
++++ solution/internal/order/http.go
 @@ -68,6 +68,18 @@
  		}
  		httpx.WriteJSON(w, http.StatusOK, o)
@@ -283,8 +296,8 @@ diff -ruN workspace/internal/order/http.go solution/internal/order/http.go
  		httpx.WriteError(w, http.StatusConflict, "INVALID_STATE", err.Error())
  	case errors.Is(err, ErrInventoryUnavailable):
 diff -ruN workspace/internal/order/service.go solution/internal/order/service.go
---- workspace/internal/order/service.go	2026-12-28 10:51:56.428303717 +0000
-+++ solution/internal/order/service.go	2026-12-28 10:51:56.552964142 +0000
+--- workspace/internal/order/service.go
++++ solution/internal/order/service.go
 @@ -8,20 +8,23 @@
  	"strings"
  	"sync"
@@ -371,8 +384,8 @@ diff -ruN workspace/internal/order/service.go solution/internal/order/service.go
  func mapInventoryErr(err error) error {
  	var ie *InventoryError
 diff -ruN workspace/internal/order/store.go solution/internal/order/store.go
---- workspace/internal/order/store.go	2026-12-28 10:51:56.523762653 +0000
-+++ solution/internal/order/store.go	2026-12-28 10:51:56.545161678 +0000
+--- workspace/internal/order/store.go
++++ solution/internal/order/store.go
 @@ -14,6 +14,7 @@
  	StatusPendingPayment = "pending_payment"
  	StatusPaid           = "paid"

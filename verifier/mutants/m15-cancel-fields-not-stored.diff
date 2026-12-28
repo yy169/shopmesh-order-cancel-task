@@ -1,0 +1,25 @@
+diff -ruN -x '*_test.go' a/solution/internal/order/service.go b/variant/internal/order/service.go
+--- a/solution/internal/order/service.go
++++ b/variant/internal/order/service.go
+@@ -189,6 +189,11 @@
+ 		return Order{}, mapInventoryErr(err)
+ 	}
+ 	now := s.now().UTC()
++	stored := o
++	stored.Status = StatusCancelled
++	stored.UpdatedAt = now
++	stored.events = append(stored.events, Event{Type: "cancelled", At: now})
++	s.store.Put(stored)
+ 	if o.Status == StatusPaid {
+ 		o.RefundCents = o.TotalCents
+ 	}
+@@ -196,8 +201,7 @@
+ 	o.CancelReason = reason
+ 	o.CancelledAt = &now
+ 	o.UpdatedAt = now
+-	o.events = append(o.events, Event{Type: "cancelled", At: now})
+-	s.store.Put(o)
++	o.events = stored.events
+ 	return o, nil
+ }
+ 

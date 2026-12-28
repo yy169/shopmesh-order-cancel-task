@@ -12,11 +12,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,12 +29,54 @@ var (
 	orderURL string
 	invURL   string
 	// proxyMode controls the proxy between order-svc and inventory-svc:
-	// 0 = forward, 1 = answer 503, 2 = drop the connection.
+	// 0 = forward, 1 = answer 503, 2 = drop the connection without forwarding,
+	// 3 = forward to inventory-svc, then drop the connection instead of answering
+	// (the inventory change happened, but order-svc never hears about it).
 	proxyMode atomic.Int32
-	// proxyDelayMS delays every forwarded request, to widen race windows.
+	// proxyDelayMS delays every request before it is forwarded. If order-svc
+	// gives up (closes the connection) during the delay, nothing is forwarded.
 	proxyDelayMS atomic.Int32
-	client       = &http.Client{Timeout: 10 * time.Second}
+	// proxyHold, when set, holds the response of the first request whose path
+	// ends with hold.suffix: the request IS forwarded and applied by
+	// inventory-svc, then the answer to order-svc waits until hold.release is
+	// closed. hold.arrived is closed once inventory-svc has answered. This makes
+	// the order "which call reached inventory first" deterministic in F10.
+	proxyHold atomic.Pointer[hold]
+	client    = &http.Client{Timeout: 10 * time.Second}
 )
+
+type hold struct {
+	suffix  string
+	arrived chan struct{}
+	release chan struct{}
+	used    atomic.Bool
+}
+
+func newHold(suffix string) *hold {
+	return &hold{suffix: suffix, arrived: make(chan struct{}), release: make(chan struct{})}
+}
+
+// exeSuffix is ".exe" on Windows, where exec needs the extension to find a binary.
+func exeSuffix() string {
+	if runtime.GOOS == "windows" {
+		return ".exe"
+	}
+	return ""
+}
+
+// dumpLogs prints the tail of each service log, to help debug a failing run.
+func dumpLogs(dir string) {
+	for _, name := range []string{"inventory-svc", "order-svc"} {
+		b, err := os.ReadFile(filepath.Join(dir, name+".log"))
+		if err != nil {
+			continue
+		}
+		if len(b) > 8192 {
+			b = b[len(b)-8192:]
+		}
+		fmt.Fprintf(os.Stderr, "---- %s log (tail) ----\n%s\n", name, b)
+	}
+}
 
 func freePort() (string, error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -75,8 +120,15 @@ func run(m *testing.M) int {
 		return 2
 	}
 	defer os.RemoveAll(bin)
+	// VERIFIER_BUILD_RACE=1 (set by run.sh when -race is available) builds the
+	// services under test with the race detector as well.
+	buildArgs := []string{"build"}
+	if os.Getenv("VERIFIER_BUILD_RACE") == "1" {
+		buildArgs = append(buildArgs, "-race")
+	}
 	for _, name := range []string{"inventory-svc", "order-svc"} {
-		cmd := exec.Command("go", "build", "-o", filepath.Join(bin, name), "./cmd/"+name)
+		args := append(append([]string{}, buildArgs...), "-o", filepath.Join(bin, name+exeSuffix()), "./cmd/"+name)
+		cmd := exec.Command("go", args...)
 		cmd.Dir = ws
 		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 		if err := cmd.Run(); err != nil {
@@ -95,7 +147,7 @@ func run(m *testing.M) int {
 		logDir = bin
 	}
 	start := func(name string, env ...string) (*exec.Cmd, error) {
-		cmd := exec.Command(filepath.Join(bin, name))
+		cmd := exec.Command(filepath.Join(bin, name+exeSuffix()))
 		cmd.Dir = ws
 		cmd.Env = append(os.Environ(), env...)
 		f, _ := os.Create(filepath.Join(logDir, name+".log"))
@@ -118,7 +170,18 @@ func run(m *testing.M) int {
 	rp := httputil.NewSingleHostReverseProxy(target)
 	proxy := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if d := proxyDelayMS.Load(); d > 0 {
-			time.Sleep(time.Duration(d) * time.Millisecond)
+			select {
+			case <-time.After(time.Duration(d) * time.Millisecond):
+			case <-r.Context().Done():
+				return // order-svc gave up: forward nothing
+			}
+		}
+		drop := func() {
+			if hj, ok := w.(http.Hijacker); ok {
+				if c, _, err := hj.Hijack(); err == nil {
+					c.Close()
+				}
+			}
 		}
 		switch proxyMode.Load() {
 		case 1:
@@ -127,12 +190,27 @@ func run(m *testing.M) int {
 			io.WriteString(w, `{"error":{"code":"UNAVAILABLE","message":"injected outage"}}`)
 			return
 		case 2:
-			if hj, ok := w.(http.Hijacker); ok {
-				if c, _, err := hj.Hijack(); err == nil {
-					c.Close()
-					return
-				}
+			drop()
+			return
+		case 3:
+			rp.ServeHTTP(httptest.NewRecorder(), r)
+			drop()
+			return
+		}
+		if h := proxyHold.Load(); h != nil && strings.HasSuffix(r.URL.Path, h.suffix) && h.used.CompareAndSwap(false, true) {
+			rec := httptest.NewRecorder()
+			rp.ServeHTTP(rec, r)
+			close(h.arrived)
+			select {
+			case <-h.release:
+			case <-time.After(5 * time.Second):
 			}
+			for k, v := range rec.Header() {
+				w.Header()[k] = v
+			}
+			w.WriteHeader(rec.Code)
+			w.Write(rec.Body.Bytes())
+			return
 		}
 		rp.ServeHTTP(w, r)
 	})}
@@ -150,7 +228,11 @@ func run(m *testing.M) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	return m.Run()
+	code := m.Run()
+	if code != 0 {
+		dumpLogs(logDir)
+	}
+	return code
 }
 
 // ---- HTTP helpers ----
@@ -169,8 +251,8 @@ func (r resp) errCode() string {
 	return ""
 }
 
-func call(t *testing.T, method, u string, body any) resp {
-	t.Helper()
+// do performs one request; it never calls t.Fatal, so it is safe in goroutines.
+func do(method, u string, body any) (resp, error) {
 	var rdr io.Reader
 	switch b := body.(type) {
 	case nil:
@@ -180,19 +262,32 @@ func call(t *testing.T, method, u string, body any) resp {
 		j, _ := json.Marshal(b)
 		rdr = bytes.NewReader(j)
 	}
-	req, _ := http.NewRequest(method, u, rdr)
+	req, err := http.NewRequest(method, u, rdr)
+	if err != nil {
+		return resp{}, err
+	}
 	if rdr != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	hr, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("%s %s: %v", method, u, err)
+		return resp{}, fmt.Errorf("%s %s: %v", method, u, err)
 	}
 	defer hr.Body.Close()
 	raw, _ := io.ReadAll(hr.Body)
 	out := resp{Status: hr.StatusCode, Raw: string(raw)}
 	_ = json.Unmarshal(raw, &out.Body)
-	return out
+	return out, nil
+}
+
+// call is do for the test goroutine: a transport error fails the test.
+func call(t *testing.T, method, u string, body any) resp {
+	t.Helper()
+	r, err := do(method, u, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }
 
 func expect(t *testing.T, r resp, status int, code string) {

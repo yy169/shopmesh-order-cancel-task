@@ -1,0 +1,13 @@
+diff -ruN -x '*_test.go' a/solution/internal/order/service.go b/variant/internal/order/service.go
+--- a/solution/internal/order/service.go
++++ b/variant/internal/order/service.go
+@@ -164,6 +164,9 @@
+ // (409), inventory release (502 on failure). The order is only changed after
+ // inventory confirmed the release, so a failed release leaves it untouched.
+ func (s *Service) Cancel(ctx context.Context, id, reason string, inputErr error) (Order, error) {
++	if inputErr != nil {
++		return Order{}, fmt.Errorf("%w: %v", ErrValidation, inputErr)
++	}
+ 	if _, ok := s.store.Get(id); !ok {
+ 		return Order{}, ErrNotFound
+ 	}

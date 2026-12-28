@@ -1,0 +1,14 @@
+diff -ruN -x '*_test.go' a/solution/internal/inventory/store.go b/variant/internal/inventory/store.go
+--- a/solution/internal/inventory/store.go
++++ b/variant/internal/inventory/store.go
+@@ -147,10 +147,6 @@
+ 		if l.SKU == "" || l.Qty <= 0 {
+ 			return nil, fmt.Errorf("%w: each line needs a sku and qty > 0", ErrValidation)
+ 		}
+-		if i, ok := idx[l.SKU]; ok {
+-			out[i].Qty += l.Qty
+-			continue
+-		}
+ 		idx[l.SKU] = len(out)
+ 		out = append(out, l)
+ 	}

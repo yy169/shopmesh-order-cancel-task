@@ -1,0 +1,13 @@
+diff -ruN -x '*_test.go' a/solution/internal/order/service.go b/variant/internal/order/service.go
+--- a/solution/internal/order/service.go
++++ b/variant/internal/order/service.go
+@@ -173,6 +173,9 @@
+ 		return Order{}, ErrNotFound
+ 	}
+ 	if o.Status == StatusCancelled {
++		if _, err := s.inv.Release(ctx, o.ReservationID); err != nil {
++			return Order{}, mapInventoryErr(err)
++		}
+ 		return o, nil
+ 	}
+ 	if inputErr != nil {

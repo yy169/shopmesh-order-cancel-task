@@ -111,3 +111,63 @@ func TestR08_InventoryDownOnCreate(t *testing.T) {
 		t.Fatalf("failed create must not store an order: %s", l.Raw)
 	}
 }
+
+// R09: inventory-svc and order-svc contract details the initial workspace
+// already has. Kept here (not only in the workspace's unit tests, which a
+// solver could edit) so they are always checked.
+func TestR09_InventoryAndOrderContract(t *testing.T) {
+	// GET /items lists every SKU with a consistent available count.
+	r := call(t, "GET", invURL+"/items", nil)
+	expect(t, r, 200, "")
+	items, _ := r.Body["items"].([]any)
+	seen := map[string]bool{}
+	for _, x := range items {
+		m, _ := x.(map[string]any)
+		seen[str(m["sku"])] = true
+		if num(m["available"]) != num(m["on_hand"])-num(m["reserved"]) {
+			t.Fatalf("available != on_hand - reserved: %v", m)
+		}
+	}
+	for _, sku := range []string{"KB-ERGO-01", "MS-WL-02", "MN-27-4K", "CB-USBC-1M", "DK-TB4", "HS-ANC-03", "LT-DESK-01"} {
+		if !seen[sku] {
+			t.Fatalf("GET /items is missing %s: %s", sku, r.Raw)
+		}
+	}
+
+	// Reserving is idempotent per order_id; duplicate SKU lines count together.
+	dk0 := stock(t, "DK-TB4")
+	oid := "verifier-r09-" + newCustomer()
+	body := map[string]any{"order_id": oid, "lines": []ln{{"DK-TB4", 1}, {"DK-TB4", 2}}}
+	r1 := call(t, "POST", invURL+"/reservations", body)
+	expect(t, r1, 201, "")
+	rid := str(r1.Body["reservation_id"])
+	if dk1 := stock(t, "DK-TB4"); dk1.Reserved != dk0.Reserved+3 || dk1.OnHand != dk0.OnHand {
+		t.Fatalf("duplicate lines not reserved together: %+v -> %+v", dk0, dk1)
+	}
+	r2 := call(t, "POST", invURL+"/reservations", body)
+	expect(t, r2, 200, "")
+	if str(r2.Body["reservation_id"]) != rid {
+		t.Fatalf("repeat reserve for the same order_id returned another reservation: %s vs %s", r2.Raw, r1.Raw)
+	}
+	if dk2 := stock(t, "DK-TB4"); dk2.Reserved != dk0.Reserved+3 {
+		t.Fatalf("repeat reserve held stock twice: %+v -> %+v", dk0, dk2)
+	}
+	g := call(t, "GET", invURL+"/reservations/"+rid, nil)
+	expect(t, g, 200, "")
+	if str(g.Body["status"]) != "active" || str(g.Body["order_id"]) != oid {
+		t.Fatalf("GET reservation: %s", g.Raw)
+	}
+	expect(t, call(t, "GET", invURL+"/reservations/res-does-not-exist", nil), 404, "NOT_FOUND")
+	expect(t, call(t, "POST", invURL+"/reservations/"+rid+"/commit", nil), 200, "")
+
+	// Duplicate lines whose sum exceeds what is available are refused as a whole.
+	cb := stock(t, "CB-USBC-1M")
+	over := call(t, "POST", invURL+"/reservations", map[string]any{"order_id": "verifier-r09-over-" + newCustomer(), "lines": []ln{{"CB-USBC-1M", cb.Available}, {"CB-USBC-1M", 1}}})
+	expect(t, over, 409, "INSUFFICIENT_STOCK")
+	if cb2 := stock(t, "CB-USBC-1M"); cb2 != cb {
+		t.Fatalf("refused reservation changed stock: %+v -> %+v", cb, cb2)
+	}
+
+	// POST /orders rejects unknown fields.
+	expect(t, call(t, "POST", orderURL+"/orders", `{"customer_id":"c-r09","lines":[{"sku":"CB-USBC-1M","qty":1}],"coupon":"FREE"}`), 400, "VALIDATION_ERROR")
+}

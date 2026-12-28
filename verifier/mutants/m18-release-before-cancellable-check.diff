@@ -1,0 +1,19 @@
+diff -ruN -x '*_test.go' a/solution/internal/order/service.go b/variant/internal/order/service.go
+--- a/solution/internal/order/service.go
++++ b/variant/internal/order/service.go
+@@ -182,12 +182,12 @@
+ 	if utf8.RuneCountInString(reason) > MaxCancelReasonRunes {
+ 		return Order{}, fmt.Errorf("%w: reason must be at most %d characters", ErrValidation, MaxCancelReasonRunes)
+ 	}
+-	if o.Status != StatusPendingPayment && o.Status != StatusPaid {
+-		return Order{}, fmt.Errorf("%w: order is %s", ErrNotCancellable, o.Status)
+-	}
+ 	if _, err := s.inv.Release(ctx, o.ReservationID); err != nil {
+ 		return Order{}, mapInventoryErr(err)
+ 	}
++	if o.Status != StatusPendingPayment && o.Status != StatusPaid {
++		return Order{}, fmt.Errorf("%w: order is %s", ErrNotCancellable, o.Status)
++	}
+ 	now := s.now().UTC()
+ 	if o.Status == StatusPaid {
+ 		o.RefundCents = o.TotalCents

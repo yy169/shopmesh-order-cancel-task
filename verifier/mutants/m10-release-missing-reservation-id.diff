@@ -1,0 +1,12 @@
+diff -ruN -x '*_test.go' a/solution/internal/inventory/http.go b/variant/internal/inventory/http.go
+--- a/solution/internal/inventory/http.go
++++ b/variant/internal/inventory/http.go
+@@ -83,7 +83,7 @@
+ 			writeErr(w, err)
+ 			return
+ 		}
+-		httpx.WriteJSON(w, http.StatusOK, res)
++		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": res.Status})
+ 	})
+ 	return mux
+ }

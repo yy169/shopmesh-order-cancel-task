@@ -1,0 +1,11 @@
+diff -ruN -x '*_test.go' a/solution/internal/order/service.go b/variant/internal/order/service.go
+--- a/solution/internal/order/service.go
++++ b/variant/internal/order/service.go
+@@ -190,7 +190,6 @@
+ 	}
+ 	now := s.now().UTC()
+ 	if o.Status == StatusPaid {
+-		o.RefundCents = o.TotalCents
+ 	}
+ 	o.Status = StatusCancelled
+ 	o.CancelReason = reason

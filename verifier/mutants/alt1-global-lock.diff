@@ -1,6 +1,6 @@
-diff -ruN a/solution/internal/inventory/store.go b/variant/internal/inventory/store.go
---- a/solution/internal/inventory/store.go	2026-12-28 10:51:56.545146462 +0000
-+++ b/variant/internal/inventory/store.go	2026-12-28 10:52:22.107048509 +0000
+diff -ruN -x '*_test.go' a/solution/internal/inventory/store.go b/variant/internal/inventory/store.go
+--- a/solution/internal/inventory/store.go
++++ b/variant/internal/inventory/store.go
 @@ -236,22 +236,17 @@
  	if !ok {
  		return Reservation{}, ErrNotFound
@@ -34,9 +34,9 @@ diff -ruN a/solution/internal/inventory/store.go b/variant/internal/inventory/st
 +	r.ReleasedFrom, r.Status, r.UpdatedAt = r.Status, StatusReleased, s.now().UTC()
  	return copyRes(r), nil
  }
-diff -ruN a/solution/internal/order/service.go b/variant/internal/order/service.go
---- a/solution/internal/order/service.go	2026-12-28 10:51:56.552964142 +0000
-+++ b/variant/internal/order/service.go	2026-12-28 10:52:22.104938468 +0000
+diff -ruN -x '*_test.go' a/solution/internal/order/service.go b/variant/internal/order/service.go
+--- a/solution/internal/order/service.go
++++ b/variant/internal/order/service.go
 @@ -46,14 +46,7 @@
  // lock serialises state changes of one order (calls to inventory included).
  func (s *Service) lock(id string) func() {

@@ -1,0 +1,12 @@
+diff -ruN -x '*_test.go' a/solution/internal/order/service.go b/variant/internal/order/service.go
+--- a/solution/internal/order/service.go
++++ b/variant/internal/order/service.go
+@@ -185,6 +185,8 @@
+ 	if o.Status != StatusPendingPayment && o.Status != StatusPaid {
+ 		return Order{}, fmt.Errorf("%w: order is %s", ErrNotCancellable, o.Status)
+ 	}
++	o.UpdatedAt = s.now().UTC()
++	s.store.Put(o)
+ 	if _, err := s.inv.Release(ctx, o.ReservationID); err != nil {
+ 		return Order{}, mapInventoryErr(err)
+ 	}

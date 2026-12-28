@@ -1,0 +1,13 @@
+diff -ruN -x '*_test.go' a/solution/internal/order/service.go b/variant/internal/order/service.go
+--- a/solution/internal/order/service.go
++++ b/variant/internal/order/service.go
+@@ -175,6 +175,9 @@
+ 	if o.Status == StatusCancelled {
+ 		return o, nil
+ 	}
++	if o.Status != StatusPendingPayment && o.Status != StatusPaid {
++		return Order{}, fmt.Errorf("%w: order is %s", ErrNotCancellable, o.Status)
++	}
+ 	if inputErr != nil {
+ 		return Order{}, fmt.Errorf("%w: invalid JSON body: %v", ErrValidation, inputErr)
+ 	}
