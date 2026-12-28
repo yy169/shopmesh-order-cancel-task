@@ -1,6 +1,29 @@
+diff -ruN workspace/internal/httpx/httpx.go solution/internal/httpx/httpx.go
+--- workspace/internal/httpx/httpx.go	2026-12-28 10:51:56.519885156 +0000
++++ solution/internal/httpx/httpx.go	2026-12-28 10:51:56.546745519 +0000
+@@ -44,3 +44,19 @@
+ 	}
+ 	return nil
+ }
++
++// DecodeJSONLenient decodes an optional JSON object body: an empty body is the
++// zero value, unknown fields are ignored, and anything after the object is an error.
++func DecodeJSONLenient(r *http.Request, v any) error {
++	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
++	if err := dec.Decode(v); err != nil {
++		if errors.Is(err, io.EOF) {
++			return nil
++		}
++		return err
++	}
++	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
++		return errors.New("unexpected data after the JSON object")
++	}
++	return nil
++}
 diff -ruN workspace/internal/inventory/http.go solution/internal/inventory/http.go
---- workspace/internal/inventory/http.go	2026-12-28 10:15:20.064765963 +0000
-+++ solution/internal/inventory/http.go	2026-12-28 10:15:20.150320243 +0000
+--- workspace/internal/inventory/http.go	2026-12-28 10:51:56.415935644 +0000
++++ solution/internal/inventory/http.go	2026-12-28 10:51:56.475598457 +0000
 @@ -77,6 +77,14 @@
  		}
  		httpx.WriteJSON(w, http.StatusOK, res)
@@ -18,7 +41,7 @@ diff -ruN workspace/internal/inventory/http.go solution/internal/inventory/http.
  
 diff -ruN workspace/internal/inventory/release_test.go solution/internal/inventory/release_test.go
 --- workspace/internal/inventory/release_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ solution/internal/inventory/release_test.go	2026-12-28 10:15:20.152837317 +0000
++++ solution/internal/inventory/release_test.go	2026-12-28 10:51:56.477317628 +0000
 @@ -0,0 +1,33 @@
 +package inventory
 +
@@ -54,8 +77,8 @@ diff -ruN workspace/internal/inventory/release_test.go solution/internal/invento
 +	}
 +}
 diff -ruN workspace/internal/inventory/store.go solution/internal/inventory/store.go
---- workspace/internal/inventory/store.go	2026-12-28 10:15:20.198628748 +0000
-+++ solution/internal/inventory/store.go	2026-12-28 10:15:20.219185827 +0000
+--- workspace/internal/inventory/store.go	2026-12-28 10:51:56.522029652 +0000
++++ solution/internal/inventory/store.go	2026-12-28 10:51:56.545146462 +0000
 @@ -16,6 +16,7 @@
  const (
  	StatusActive    = "active"    // stock is held (reserved), not yet deducted
@@ -111,8 +134,8 @@ diff -ruN workspace/internal/inventory/store.go solution/internal/inventory/stor
 +}
 diff -ruN workspace/internal/order/cancel_test.go solution/internal/order/cancel_test.go
 --- workspace/internal/order/cancel_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ solution/internal/order/cancel_test.go	2026-12-28 10:15:20.161962634 +0000
-@@ -0,0 +1,84 @@
++++ solution/internal/order/cancel_test.go	2026-12-28 10:51:56.485078883 +0000
+@@ -0,0 +1,103 @@
 +package order
 +
 +import (
@@ -127,7 +150,7 @@ diff -ruN workspace/internal/order/cancel_test.go solution/internal/order/cancel
 +	svc, inv := newTestService(t)
 +	ctx := context.Background()
 +	o, _ := svc.Create(ctx, "c1", []Line{{"A", 4}})
-+	o, err := svc.Cancel(ctx, o.ID, "  no longer needed ")
++	o, err := svc.Cancel(ctx, o.ID, "  no longer needed ", nil)
 +	if err != nil || o.Status != StatusCancelled || o.CancelReason != "no longer needed" || o.RefundCents != 0 || o.CancelledAt == nil {
 +		t.Fatalf("cancel pending: %+v %v", o, err)
 +	}
@@ -136,7 +159,7 @@ diff -ruN workspace/internal/order/cancel_test.go solution/internal/order/cancel
 +	}
 +	p, _ := svc.Create(ctx, "c1", []Line{{"A", 2}})
 +	svc.Pay(ctx, p.ID)
-+	p, err = svc.Cancel(ctx, p.ID, "")
++	p, err = svc.Cancel(ctx, p.ID, "", nil)
 +	if err != nil || p.RefundCents != 2000 {
 +		t.Fatalf("cancel paid: %+v %v", p, err)
 +	}
@@ -148,16 +171,16 @@ diff -ruN workspace/internal/order/cancel_test.go solution/internal/order/cancel
 +func TestCancelRules(t *testing.T) {
 +	svc, _ := newTestService(t)
 +	ctx := context.Background()
-+	if _, err := svc.Cancel(ctx, "missing", ""); !errors.Is(err, ErrNotFound) {
++	if _, err := svc.Cancel(ctx, "missing", "", nil); !errors.Is(err, ErrNotFound) {
 +		t.Fatalf("want ErrNotFound, got %v", err)
 +	}
 +	o, _ := svc.Create(ctx, "c1", []Line{{"A", 1}})
-+	if _, err := svc.Cancel(ctx, o.ID, strings.Repeat("x", 201)); !errors.Is(err, ErrValidation) {
++	if _, err := svc.Cancel(ctx, o.ID, strings.Repeat("x", 201), nil); !errors.Is(err, ErrValidation) {
 +		t.Fatalf("want ErrValidation, got %v", err)
 +	}
 +	svc.Pay(ctx, o.ID)
 +	svc.Ship(o.ID)
-+	if _, err := svc.Cancel(ctx, o.ID, ""); !errors.Is(err, ErrNotCancellable) {
++	if _, err := svc.Cancel(ctx, o.ID, "", nil); !errors.Is(err, ErrNotCancellable) {
 +		t.Fatalf("want ErrNotCancellable, got %v", err)
 +	}
 +}
@@ -170,7 +193,7 @@ diff -ruN workspace/internal/order/cancel_test.go solution/internal/order/cancel
 +	var wg sync.WaitGroup
 +	for i := 0; i < 20; i++ {
 +		wg.Add(1)
-+		go func() { defer wg.Done(); svc.Cancel(ctx, o.ID, "") }()
++		go func() { defer wg.Done(); svc.Cancel(ctx, o.ID, "", nil) }()
 +	}
 +	wg.Wait()
 +	got, _ := svc.Get(o.ID)
@@ -190,16 +213,35 @@ diff -ruN workspace/internal/order/cancel_test.go solution/internal/order/cancel
 +	ctx := context.Background()
 +	o, _ := svc.Create(ctx, "c1", []Line{{"A", 1}})
 +	svc.inv = NewInventoryClient("http://127.0.0.1:1")
-+	if _, err := svc.Cancel(ctx, o.ID, ""); !errors.Is(err, ErrInventoryUnavailable) {
++	if _, err := svc.Cancel(ctx, o.ID, "", nil); !errors.Is(err, ErrInventoryUnavailable) {
 +		t.Fatalf("want ErrInventoryUnavailable, got %v", err)
 +	}
 +	if got, _ := svc.Get(o.ID); got.Status != StatusPendingPayment {
 +		t.Fatalf("order changed: %+v", got)
 +	}
 +}
++
++func TestCancelPrecedence(t *testing.T) {
++	svc, _ := newTestService(t)
++	ctx := context.Background()
++	long := strings.Repeat("x", 201)
++	if _, err := svc.Cancel(ctx, "missing", long, errors.New("bad json")); !errors.Is(err, ErrNotFound) {
++		t.Fatalf("missing order must be 404 first, got %v", err)
++	}
++	o, _ := svc.Create(ctx, "c1", []Line{{"A", 1}})
++	first, _ := svc.Cancel(ctx, o.ID, "first", nil)
++	again, err := svc.Cancel(ctx, o.ID, long, errors.New("bad json"))
++	if err != nil || again.CancelReason != "first" || !again.CancelledAt.Equal(*first.CancelledAt) {
++		t.Fatalf("cancelled order must be returned unchanged: %+v %v", again, err)
++	}
++	p, _ := svc.Create(ctx, "c1", []Line{{"A", 1}})
++	if _, err := svc.Cancel(ctx, p.ID, "  "+strings.Repeat("y", 200)+"  ", nil); err != nil {
++		t.Fatalf("reason is counted after trimming: %v", err)
++	}
++}
 diff -ruN workspace/internal/order/client.go solution/internal/order/client.go
---- workspace/internal/order/client.go	2026-12-28 10:15:20.202893207 +0000
-+++ solution/internal/order/client.go	2026-12-28 10:15:20.227223570 +0000
+--- workspace/internal/order/client.go	2026-12-28 10:51:56.526792098 +0000
++++ solution/internal/order/client.go	2026-12-28 10:51:56.552287367 +0000
 @@ -102,3 +102,8 @@
  func (c *InventoryClient) Commit(ctx context.Context, reservationID string) (ReservationInfo, error) {
  	return c.do(ctx, http.MethodPost, "/reservations/"+reservationID+"/commit", nil)
@@ -210,9 +252,9 @@ diff -ruN workspace/internal/order/client.go solution/internal/order/client.go
 +	return c.do(ctx, http.MethodPost, "/reservations/"+reservationID+"/release", nil)
 +}
 diff -ruN workspace/internal/order/http.go solution/internal/order/http.go
---- workspace/internal/order/http.go	2026-12-28 10:15:20.079565665 +0000
-+++ solution/internal/order/http.go	2026-12-28 10:15:20.166359513 +0000
-@@ -68,6 +68,21 @@
+--- workspace/internal/order/http.go	2026-12-28 10:51:56.425828871 +0000
++++ solution/internal/order/http.go	2026-12-28 10:51:56.489283881 +0000
+@@ -68,6 +68,18 @@
  		}
  		httpx.WriteJSON(w, http.StatusOK, o)
  	})
@@ -220,11 +262,8 @@ diff -ruN workspace/internal/order/http.go solution/internal/order/http.go
 +		var req struct {
 +			Reason string `json:"reason"`
 +		}
-+		if err := httpx.DecodeJSON(r, &req, true); err != nil {
-+			httpx.WriteError(w, http.StatusBadRequest, "VALIDATION_ERROR", "invalid JSON body: "+err.Error())
-+			return
-+		}
-+		o, err := s.Cancel(r.Context(), r.PathValue("id"), req.Reason)
++		inputErr := httpx.DecodeJSONLenient(r, &req)
++		o, err := s.Cancel(r.Context(), r.PathValue("id"), req.Reason, inputErr)
 +		if err != nil {
 +			writeErr(w, err)
 +			return
@@ -234,7 +273,7 @@ diff -ruN workspace/internal/order/http.go solution/internal/order/http.go
  	return mux
  }
  
-@@ -81,6 +96,8 @@
+@@ -81,6 +93,8 @@
  		httpx.WriteError(w, http.StatusBadRequest, "UNKNOWN_SKU", err.Error())
  	case errors.Is(err, ErrInsufficient):
  		httpx.WriteError(w, http.StatusConflict, "INSUFFICIENT_STOCK", err.Error())
@@ -244,8 +283,8 @@ diff -ruN workspace/internal/order/http.go solution/internal/order/http.go
  		httpx.WriteError(w, http.StatusConflict, "INVALID_STATE", err.Error())
  	case errors.Is(err, ErrInventoryUnavailable):
 diff -ruN workspace/internal/order/service.go solution/internal/order/service.go
---- workspace/internal/order/service.go	2026-12-28 10:15:20.083624317 +0000
-+++ solution/internal/order/service.go	2026-12-28 10:15:20.224901948 +0000
+--- workspace/internal/order/service.go	2026-12-28 10:51:56.428303717 +0000
++++ solution/internal/order/service.go	2026-12-28 10:51:56.552964142 +0000
 @@ -8,20 +8,23 @@
  	"strings"
  	"sync"
@@ -275,33 +314,42 @@ diff -ruN workspace/internal/order/service.go solution/internal/order/service.go
  }
  
  // Service holds the order use cases.
-@@ -148,6 +151,46 @@
+@@ -148,6 +151,55 @@
  	s.store.Put(o)
  	return o, nil
  }
 +
-+// MaxCancelReasonRunes bounds the free-text cancel reason.
++// MaxCancelReasonRunes bounds the free-text cancel reason, counted in
++// characters after trimming surrounding whitespace.
 +const MaxCancelReasonRunes = 200
 +
 +// Cancel cancels a pending_payment or paid order and returns its stock.
-+// The order is only changed after inventory confirmed the release, so a failed
-+// release leaves the order exactly as it was. Cancelling a cancelled order is
-+// a no-op that returns it unchanged.
-+func (s *Service) Cancel(ctx context.Context, id, reason string) (Order, error) {
-+	reason = strings.TrimSpace(reason)
-+	if utf8.RuneCountInString(reason) > MaxCancelReasonRunes {
-+		return Order{}, fmt.Errorf("%w: reason must be at most %d characters", ErrValidation, MaxCancelReasonRunes)
++// inputErr is a problem the HTTP layer found in the request body (nil if none).
++//
++// Checks run in this order: unknown order (404), already cancelled (returned
++// unchanged, request body ignored), invalid input (400), not cancellable
++// (409), inventory release (502 on failure). The order is only changed after
++// inventory confirmed the release, so a failed release leaves it untouched.
++func (s *Service) Cancel(ctx context.Context, id, reason string, inputErr error) (Order, error) {
++	if _, ok := s.store.Get(id); !ok {
++		return Order{}, ErrNotFound
 +	}
 +	defer s.lock(id)()
 +	o, ok := s.store.Get(id)
 +	if !ok {
 +		return Order{}, ErrNotFound
 +	}
-+	switch o.Status {
-+	case StatusCancelled:
++	if o.Status == StatusCancelled {
 +		return o, nil
-+	case StatusPendingPayment, StatusPaid:
-+	default:
++	}
++	if inputErr != nil {
++		return Order{}, fmt.Errorf("%w: invalid JSON body: %v", ErrValidation, inputErr)
++	}
++	reason = strings.TrimSpace(reason)
++	if utf8.RuneCountInString(reason) > MaxCancelReasonRunes {
++		return Order{}, fmt.Errorf("%w: reason must be at most %d characters", ErrValidation, MaxCancelReasonRunes)
++	}
++	if o.Status != StatusPendingPayment && o.Status != StatusPaid {
 +		return Order{}, fmt.Errorf("%w: order is %s", ErrNotCancellable, o.Status)
 +	}
 +	if _, err := s.inv.Release(ctx, o.ReservationID); err != nil {
@@ -323,8 +371,8 @@ diff -ruN workspace/internal/order/service.go solution/internal/order/service.go
  func mapInventoryErr(err error) error {
  	var ie *InventoryError
 diff -ruN workspace/internal/order/store.go solution/internal/order/store.go
---- workspace/internal/order/store.go	2026-12-28 10:15:20.197460879 +0000
-+++ solution/internal/order/store.go	2026-12-28 10:15:20.227361886 +0000
+--- workspace/internal/order/store.go	2026-12-28 10:51:56.523762653 +0000
++++ solution/internal/order/store.go	2026-12-28 10:51:56.545161678 +0000
 @@ -14,6 +14,7 @@
  	StatusPendingPayment = "pending_payment"
  	StatusPaid           = "paid"

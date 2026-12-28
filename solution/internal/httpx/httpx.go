@@ -44,3 +44,19 @@ func DecodeJSON(r *http.Request, v any, allowEmpty bool) error {
 	}
 	return nil
 }
+
+// DecodeJSONLenient decodes an optional JSON object body: an empty body is the
+// zero value, unknown fields are ignored, and anything after the object is an error.
+func DecodeJSONLenient(r *http.Request, v any) error {
+	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	if err := dec.Decode(v); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected data after the JSON object")
+	}
+	return nil
+}

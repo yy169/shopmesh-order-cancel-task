@@ -5,6 +5,8 @@
 > refuse shipped orders, stay idempotent and race-safe, and leave the order untouched
 > when inventory-svc is down. All existing behaviour must keep working.
 
+> 包结构：本仓库同时含初始代码 `workspace/`（解题者在这里改）、参考解 `solution/` 和验收器 `verifier/`。交给解题者时只给本文件和 `workspace/`；验收时对解题者改好的目录运行 `./verifier/run.sh <目录>`。
+
 ## 背景
 
 `workspace/` 是一个小型电商后端，由两个 Go 微服务组成，只用标准库（Go ≥ 1.22），通过 HTTP 互相调用：
@@ -62,16 +64,25 @@
 
 并在事件流里追加**恰好一个** `cancelled` 事件。
 
-校验：
+请求体与校验：
 
-- `reason` 最多 **200 个字符**（按 Unicode 字符数，不是字节数），超出 → `400 VALIDATION_ERROR`，订单不变。
-- 请求体不是合法 JSON → `400 VALIDATION_ERROR`。
+- 请求体是可选的 JSON 对象，**忽略未知字段**（如 `{"reason":"x","source":"app"}` 照常处理）；JSON 不合法或对象后面还有多余内容 → `400 VALIDATION_ERROR`。
+- `reason` 先去掉首尾空白，**按去掉后的 Unicode 字符数**计，最多 200 个字符；超出 → `400 VALIDATION_ERROR`，订单不变。
+
+判定顺序（多个条件同时成立时按此优先）：
+
+1. 订单不存在 → `404 NOT_FOUND`（不看请求体）
+2. 订单已是 `cancelled` → `200` 原样返回（不看请求体）
+3. 请求体不合法 / `reason` 超长 → `400 VALIDATION_ERROR`
+4. 订单不可取消（如 `shipped`）→ `409 ORDER_NOT_CANCELLABLE`
+5. 调用 inventory-svc 释放库存，失败 → `502 INVENTORY_UNAVAILABLE`
 
 可靠性要求：
 
 - **先确认库存回补成功，再改订单。** inventory-svc 不可达、超时或返回 5xx 时，返回 `502 INVENTORY_UNAVAILABLE`，订单保持原状态，不记 `cancelled` 事件；恢复后重试取消可以成功，且库存只回补一次。
 - **并发安全。** 同一订单同时收到多个取消请求，全部返回 200，库存只回补一次、只记一个事件。支付与取消并发时，最终结果必须自洽：如果支付请求返回了 200，订单被取消时 `refund_cents` 必须等于总额；如果支付失败，则不退款。
 - 已取消订单再 `pay` / `ship` → `409 INVALID_STATE`。
+- 是否退款只看订单状态：订单处于 `paid` 才算已付款。若某次 `pay` 返回了错误（例如 502），订单仍是 `pending_payment`，之后取消时 `refund_cents = 0`；库存侧按预留单当时的实际状态回补（`active` 释放占用、`committed` 回补实物），保证库存账与 inventory-svc 一致。
 
 ### 3. 不能破坏的既有行为
 
@@ -86,7 +97,9 @@
 ## 怎样算完成
 
 ```bash
-./verifier/run.sh workspace      # 退出码 0 即通过
+./verifier/run.sh <你改好的 workspace 目录>      # 退出码 0 即通过
 ```
+
+（本仓库里的 `workspace/` 是初始版，直接跑会失败；`./verifier/run.sh solution` 是参考解，会通过。）
 
 验收脚本会从你的 `workspace` 编译两个服务、用验收方自己的种子数据在随机端口启动，并只通过 HTTP 黑盒检查（库存一律直接向 inventory-svc 查询），所以只改单元测试、写死返回值或只改一个服务都过不了。

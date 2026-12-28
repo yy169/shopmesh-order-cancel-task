@@ -7,8 +7,8 @@
 | [`TASK.md`](TASK.md) | 交给解题者的任务说明（需求、接口、状态表、验收方式） |
 | [`workspace/`](workspace) | 初始 workspace：order-svc + inventory-svc 两个可运行的服务、业务种子数据、既有单元测试；**不含**取消功能 |
 | [`solution/`](solution) · [`solution.patch`](solution.patch) | 参考解（完整代码树，以及相对 `workspace/` 的补丁） |
-| [`verifier/`](verifier) | 验收器：黑盒 HTTP 测试（10 项新功能 + 8 项回归），自带种子数据、故障注入代理 |
-| [`verifier/mutants/`](verifier/mutants) | 验收器自检用：6 个「错误实现」补丁 + 1 个「另一种正确实现」补丁 |
+| [`verifier/`](verifier) | 验收器：黑盒 HTTP 测试（11 项新功能 + 8 项回归），自带种子数据、故障注入代理 |
+| [`verifier/mutants/`](verifier/mutants) | 验收器自检用：7 个「错误实现」补丁 + 1 个「另一种正确实现」补丁 |
 | [`scripts/selfcheck.sh`](scripts/selfcheck.sh) | 一键检查验收器本身：初始失败、参考解通过、错误实现全被抓、另一正确实现通过 |
 | [`scripts/run-local.sh`](scripts/run-local.sh) | 本地启动两个服务手动调试 |
 | [`VERIFICATION.md`](VERIFICATION.md) | 真实运行的命令与原始输出、环境版本 |
@@ -25,7 +25,7 @@
 # 验收参考解（应全部通过，退出码 0）
 ./verifier/run.sh solution
 
-# 验收初始 workspace（应失败：10 项新功能测试不过，8 项回归测试通过）
+# 验收初始 workspace（应失败：11 项新功能测试不过，8 项回归测试通过）
 ./verifier/run.sh workspace
 
 # 检查验收器本身
@@ -55,6 +55,7 @@ curl -s -X POST localhost:8080/orders/ord-000001/cancel -d '{"reason":"changed m
 | F08 | 库存服务 503 / 断连：502，订单不变；恢复后重试成功且只回补一次 |
 | F09 | inventory `release` 接口：active/committed 两种回补、幂等、释放后 commit 409、404 |
 | F10 | 支付与取消并发（加延迟扩大竞态窗口）：支付成功必退款，库存一致 |
+| F11 | 判定顺序（不存在优先 404、已取消优先原样 200）、reason 去空白后计数、忽略未知字段、拒绝 JSON 后多余内容 |
 | R01–R08 | 既有行为回归：健康检查、定价与预留、全有或全无、支付扣减、发货与事件、校验、按客户查询、下单时库存不可用 |
 
-- **区分度**：`scripts/selfcheck.sh` 证明 6 个典型错误实现（不回补库存、回补不幂等、已发货可取消、无订单锁、不退款、忽略库存错误）各自至少挂一项；而换一种写法的正确实现（全局锁 + 不同的回补写法）照样通过。验收只看状态码、错误码和业务字段，不比对错误文案、时间戳或多余字段。
+- **区分度**：`scripts/selfcheck.sh` 证明 7 个典型错误实现（不回补库存、回补不幂等、已发货可取消、无订单锁、不退款、忽略库存错误、先校验请求体再查订单）各自至少挂一项；而换一种写法的正确实现（全局锁 + 不同的回补写法）照样通过。验收只看状态码、错误码和业务字段，不比对错误文案、时间戳或多余字段。

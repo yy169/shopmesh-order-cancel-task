@@ -285,3 +285,36 @@ func TestF10_PayAndCancelRaceStaysConsistent(t *testing.T) {
 		}
 	}
 }
+
+func TestF11_CancelInputRulesAndPrecedence(t *testing.T) {
+	long := strings.Repeat("x", 201)
+	// An unknown order is 404 whatever the body says.
+	expect(t, cancel(t, "ord-does-not-exist", map[string]any{"reason": long}), 404, "NOT_FOUND")
+	expect(t, cancel(t, "ord-does-not-exist", "{bad json"), 404, "NOT_FOUND")
+
+	// An already cancelled order is returned unchanged whatever the body says.
+	o := createOrder(t, ln{"CB-USBC-1M", 1})
+	id := str(o["id"])
+	first := cancel(t, id, map[string]any{"reason": "first"})
+	expect(t, first, 200, "")
+	for _, body := range []any{map[string]any{"reason": long}, "{bad json"} {
+		again := cancel(t, id, body)
+		expect(t, again, 200, "")
+		if str(again.Body["cancel_reason"]) != "first" || str(again.Body["cancelled_at"]) != str(first.Body["cancelled_at"]) {
+			t.Fatalf("cancelled order changed: %s", again.Raw)
+		}
+	}
+
+	// The reason is trimmed, and its length is counted after trimming.
+	o2 := createOrder(t, ln{"CB-USBC-1M", 1})
+	r := cancel(t, str(o2["id"]), map[string]any{"reason": "  " + strings.Repeat("y", 200) + "\t "})
+	expect(t, r, 200, "")
+	if str(r.Body["cancel_reason"]) != strings.Repeat("y", 200) {
+		t.Fatalf("cancel_reason not trimmed: %q", r.Body["cancel_reason"])
+	}
+
+	// Unknown fields are ignored; data after the JSON object is rejected.
+	o3 := createOrder(t, ln{"CB-USBC-1M", 1})
+	expect(t, cancel(t, str(o3["id"]), `{"reason":"x"} trailing`), 400, "VALIDATION_ERROR")
+	expect(t, cancel(t, str(o3["id"]), `{"reason":"x","source":"app"}`), 200, "")
+}

@@ -72,11 +72,8 @@ func Handler(s *Service) http.Handler {
 		var req struct {
 			Reason string `json:"reason"`
 		}
-		if err := httpx.DecodeJSON(r, &req, true); err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "VALIDATION_ERROR", "invalid JSON body: "+err.Error())
-			return
-		}
-		o, err := s.Cancel(r.Context(), r.PathValue("id"), req.Reason)
+		inputErr := httpx.DecodeJSONLenient(r, &req)
+		o, err := s.Cancel(r.Context(), r.PathValue("id"), req.Reason, inputErr)
 		if err != nil {
 			writeErr(w, err)
 			return

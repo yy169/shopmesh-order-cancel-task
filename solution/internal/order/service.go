@@ -152,28 +152,37 @@ func (s *Service) Ship(id string) (Order, error) {
 	return o, nil
 }
 
-// MaxCancelReasonRunes bounds the free-text cancel reason.
+// MaxCancelReasonRunes bounds the free-text cancel reason, counted in
+// characters after trimming surrounding whitespace.
 const MaxCancelReasonRunes = 200
 
 // Cancel cancels a pending_payment or paid order and returns its stock.
-// The order is only changed after inventory confirmed the release, so a failed
-// release leaves the order exactly as it was. Cancelling a cancelled order is
-// a no-op that returns it unchanged.
-func (s *Service) Cancel(ctx context.Context, id, reason string) (Order, error) {
-	reason = strings.TrimSpace(reason)
-	if utf8.RuneCountInString(reason) > MaxCancelReasonRunes {
-		return Order{}, fmt.Errorf("%w: reason must be at most %d characters", ErrValidation, MaxCancelReasonRunes)
+// inputErr is a problem the HTTP layer found in the request body (nil if none).
+//
+// Checks run in this order: unknown order (404), already cancelled (returned
+// unchanged, request body ignored), invalid input (400), not cancellable
+// (409), inventory release (502 on failure). The order is only changed after
+// inventory confirmed the release, so a failed release leaves it untouched.
+func (s *Service) Cancel(ctx context.Context, id, reason string, inputErr error) (Order, error) {
+	if _, ok := s.store.Get(id); !ok {
+		return Order{}, ErrNotFound
 	}
 	defer s.lock(id)()
 	o, ok := s.store.Get(id)
 	if !ok {
 		return Order{}, ErrNotFound
 	}
-	switch o.Status {
-	case StatusCancelled:
+	if o.Status == StatusCancelled {
 		return o, nil
-	case StatusPendingPayment, StatusPaid:
-	default:
+	}
+	if inputErr != nil {
+		return Order{}, fmt.Errorf("%w: invalid JSON body: %v", ErrValidation, inputErr)
+	}
+	reason = strings.TrimSpace(reason)
+	if utf8.RuneCountInString(reason) > MaxCancelReasonRunes {
+		return Order{}, fmt.Errorf("%w: reason must be at most %d characters", ErrValidation, MaxCancelReasonRunes)
+	}
+	if o.Status != StatusPendingPayment && o.Status != StatusPaid {
 		return Order{}, fmt.Errorf("%w: order is %s", ErrNotCancellable, o.Status)
 	}
 	if _, err := s.inv.Release(ctx, o.ReservationID); err != nil {
